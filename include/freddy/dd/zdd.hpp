@@ -7,6 +7,7 @@
 #include "freddy/config.hpp"                  // config
 #include "freddy/detail/manager.hpp"          // detail::manager
 #include "freddy/detail/operation/conj.hpp"   // detail::conj
+#include "freddy/detail/operation/mul.hpp"    // detail::mul
 #include "freddy/detail/operation/plus.hpp"   // detail::plus
 #include "freddy/expansion.hpp"               // expansion::S
 
@@ -19,6 +20,7 @@
 #include <string_view>    // std::string_view
 #include <utility>        // std::forward
 #include <vector>         // std::vector
+
 
 namespace freddy
 {
@@ -43,6 +45,14 @@ class zdd final
 
     // negation (Complement)
     auto operator~() const -> zdd;
+
+    // Produkt P * Q = {p u q | p in P, q in Q}
+    auto operator*=(zdd const&) -> zdd&;
+    friend auto operator*(zdd lhs, zdd const& rhs)
+    {
+        lhs *= rhs;
+        return lhs;
+    }
 
     friend auto operator&(zdd lhs, zdd const& rhs)
     {
@@ -145,18 +155,39 @@ class zdd final
 class zdd_manager final : public detail::manager<bool, bool>
 {
   public:
-    explicit zdd_manager(struct config const cfg = {}) :
+    // the variable space is fixed on construction: no variables can be added afterwards
+    explicit zdd_manager(std::vector<std::string> const& space, struct config const cfg = {}) :
             manager{tmls(), cfg}  // NOLINT(clang-analyzer-cplusplus.NewDeleteLeaks)
-    {}
-
-    auto var(std::string_view lbl = {})
     {
-        return zdd{manager::var(expansion::S, lbl), this};
+        for (auto const& lbl : space)
+        {
+            manager::var(expansion::S, lbl);
+        }
     }
 
     auto var(var_index const x) noexcept
     {
         return zdd{manager::var(x), this};
+    }
+
+    // One-Set
+    auto one_set(var_index const x)
+    {
+        assert(x < var_count());
+
+        auto result = manager::var(x);
+
+        for (var_index j = 0; j < var_count(); ++j)
+        {
+            if (j == x)
+            {
+                continue;
+            }
+
+            result = mul(result, disj(manager::var(j), constant(1)));  // * (x_j + 1)
+        }
+
+        return zdd{std::move(result), this};
     }
 
     auto zero() noexcept
@@ -211,7 +242,6 @@ class zdd_manager final : public detail::manager<bool, bool>
         return fs;
     }
 
-
     auto conj(edge_ptr const& f, edge_ptr const& g) -> edge_ptr override
     {
         assert(f);
@@ -233,29 +263,172 @@ class zdd_manager final : public detail::manager<bool, bool>
         }
 
         auto const x = top_var(f, g);
-        auto const ftop = f->ch()->br().x;
-        auto const gtop = g->ch()->br().x;
+        // P.top == x / Q.top == x (terminals lie below all variables, as in the paper)
+        auto const ftop = !f->is_const() && f->ch()->br().x == x;
+        auto const gtop = !g->is_const() && g->ch()->br().x == x;
 
         // if (P.top < Q.top) R <- P0 n Q;
-        if (ftop < gtop)
+        if (ftop && !gtop)
             op.set_result(conj(cof(f,x,false),g));
 
         // if (P.top > Q.top) R <- P n Q0;
-        if (ftop > gtop)
-            op.set_result(conj(f,cof(g,x,false)));;
+        if (!ftop && gtop)
+            op.set_result(conj(f,cof(g,x,false)));
 
         // if (P.top = Q.top) R <- Getnode(P.top, P0 n Q0, P1 n Q1);
-        if (ftop == gtop)
+        if (ftop && gtop)
         {
             auto hi = conj(cof(f, x, true), cof(g, x, true));
             auto lo = conj(cof(f, x, false), cof(g, x, false));
             op.set_result(branch(x, std::move(hi), std::move(lo)));
         }
+
+        return cache(std::move(op))->get_result();
     }
 
     auto disj(edge_ptr const& f, edge_ptr const& g) -> edge_ptr override
     {
-        return complement(conj(complement(f), complement(g)));
+        assert(f);
+        assert(g);
+
+        // ∅ ∪ G = G
+        if (f == constant(0))
+        {
+            return g;
+        }
+
+        // F ∪ ∅ = F || F ∪ F = F
+        if (g == constant(0) || f == g)
+        {
+            return f;
+        }
+
+        detail::plus op{f, g};
+
+        if (auto const* const entry = cached(op))
+        {
+            return entry->get_result();
+        }
+
+        auto const x = top_var(f, g);
+        // P.top == x / Q.top == x
+        auto const ftop = !f->is_const() && f->ch()->br().x == x;
+        auto const gtop = !g->is_const() && g->ch()->br().x == x;
+
+        // if (P.top < Q.top)
+        // R <- Getnode(P.top, P0 ∪ Q, P1);
+        if (ftop && !gtop)
+        {
+            auto hi = cof(f, x, true);               // P1
+            auto lo = disj(cof(f, x, false), g);     // P0 ∪ Q
+
+            op.set_result(branch(x, std::move(hi), std::move(lo)));
+        }
+
+        // if (P.top > Q.top)
+        // R <- Getnode(Q.top, P ∪ Q0, Q1);
+        if (!ftop && gtop)
+        {
+            auto hi = cof(g, x, true);               // Q1
+            auto lo = disj(f, cof(g, x, false));     // P ∪ Q0
+
+            op.set_result(branch(x, std::move(hi), std::move(lo)));
+        }
+
+        // if (P.top = Q.top)
+        // R <- Getnode(P.top, P0 ∪ Q0, P1 ∪ Q1);
+        if (ftop && gtop)
+        {
+            auto hi = disj(cof(f, x, true), cof(g, x, true));
+            auto lo = disj(cof(f, x, false), cof(g, x, false));
+
+            op.set_result(branch(x, std::move(hi), std::move(lo)));
+        }
+
+        return cache(std::move(op))->get_result();
+    }
+
+    // Product
+    auto mul(edge_ptr f, edge_ptr g) -> edge_ptr override
+    {
+        assert(f);
+        assert(g);
+
+        // P * 0 = 0
+        if (f == constant(0) || g == constant(0))
+        {
+            return constant(0);
+        }
+
+        // 1 * Q = Q
+        if (f == constant(1))
+        {
+            return g;
+        }
+
+        // P * 1 = P
+        if (g == constant(1))
+        {
+            return f;
+        }
+
+        detail::mul op{f, g};
+        if (auto const* const entry = cached(op))
+        {
+            return entry->get_result();
+        }
+
+        auto const x = top_var(f, g);
+
+        // P.top == x / Q.top == x
+        auto const ftop = !f->is_const() && f->ch()->br().x == x;
+        auto const gtop = !g->is_const() && g->ch()->br().x == x;
+
+        // P.top < Q.top
+        // hi = P1 * Q
+        // lo = P0 * Q
+        if (ftop && !gtop)
+        {
+            auto hi = mul(cof(f, x, true), g);
+            auto lo = mul(cof(f, x, false), g);
+
+            op.set_result(branch(x, std::move(hi), std::move(lo)));
+        }
+
+        // P.top > Q.top
+        // hi = P * Q1
+        // lo = P * Q0
+        if (!ftop && gtop)
+        {
+            auto hi = mul(f, cof(g, x, true));
+            auto lo = mul(f, cof(g, x, false));
+
+            op.set_result(branch(x, std::move(hi), std::move(lo)));
+        }
+
+        // P.top = Q.top
+        if (ftop && gtop)
+        {
+            auto const f_hi = cof(f, x, true);   // P1
+            auto const f_lo = cof(f, x, false);  // P0
+
+            auto const g_hi = cof(g, x, true);   // Q1
+            auto const g_lo = cof(g, x, false);  // Q0
+
+            // hi = P1Q1 ∪ P1Q0 ∪ P0Q1
+            auto hi1 = mul(f_hi, g_hi);
+            auto hi2 = mul(f_hi, g_lo);
+            auto hi3 = mul(f_lo, g_hi);
+
+            auto hi = disj(disj(hi1, hi2), hi3);
+
+            // lo = P0Q0
+            auto lo = mul(f_lo, g_lo);
+
+            op.set_result(branch(x, std::move(hi), std::move(lo)));
+        }
+
+        return cache(std::move(op))->get_result();
     }
 
     auto complement(edge_ptr const& f) -> edge_ptr override
@@ -291,11 +464,6 @@ class zdd_manager final : public detail::manager<bool, bool>
         }
 
         return path_count(f->ch()->br().hi) + path_count(f->ch()->br().lo);
-    }
-
-    auto mul(edge_ptr f, edge_ptr g) -> edge_ptr override
-    {
-        return conj(f, g);
     }
 
     auto plus(edge_ptr f, edge_ptr g) -> edge_ptr override
@@ -380,6 +548,16 @@ inline auto zdd::operator|=(zdd const& rhs) -> zdd&
     assert(mgr);
     assert(mgr == rhs.mgr);
     f = mgr->disj(f, rhs.f);
+    return *this;
+}
+
+inline auto zdd::operator*=(zdd const& rhs) -> zdd&
+{
+    assert(mgr);
+    assert(mgr == rhs.mgr);
+
+    f = mgr->mul(f, rhs.f);
+
     return *this;
 }
 
