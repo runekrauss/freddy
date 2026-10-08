@@ -7,11 +7,12 @@
 #include "freddy/config.hpp"                  // config
 #include "freddy/detail/manager.hpp"          // detail::manager
 #include "freddy/detail/operation/conj.hpp"   // detail::conj
+#include "freddy/detail/operation/ite.hpp"    // detail::ite (cache key for diff)
 #include "freddy/detail/operation/mul.hpp"    // detail::mul
 #include "freddy/detail/operation/plus.hpp"   // detail::plus
 #include "freddy/expansion.hpp"               // expansion::S
 
-#include <algorithm>      // std::ranges::transform
+#include <algorithm>      // std::ranges::count, std::ranges::transform
 #include <array>          // std::array
 #include <cassert>        // assert
 #include <iostream>       // std::cout
@@ -170,24 +171,25 @@ class zdd_manager final : public detail::manager<bool, bool>
         return zdd{manager::var(x), this};
     }
 
-    // One-Set
-    auto one_set(var_index const x)
+    // Universalmenge: U = prod_j (x_j + 1), alle Kombinationen des Variablenraums
+    auto universe()
     {
-        assert(x < var_count());
-
-        auto result = manager::var(x);
+        auto result = constant(1);
 
         for (var_index j = 0; j < var_count(); ++j)
         {
-            if (j == x)
-            {
-                continue;
-            }
-
             result = mul(result, disj(manager::var(j), constant(1)));  // * (x_j + 1)
         }
 
         return zdd{std::move(result), this};
+    }
+
+    // One-Set: x * U, alle Kombinationen, die x enthalten
+    auto one_set(var_index const x)
+    {
+        assert(x < var_count());
+
+        return zdd{mul(manager::var(x), universe().f), this};
     }
 
     auto zero() noexcept
@@ -431,23 +433,67 @@ class zdd_manager final : public detail::manager<bool, bool>
         return cache(std::move(op))->get_result();
     }
 
-    auto complement(edge_ptr const& f) -> edge_ptr override
+    // Differenz P \ Q
+    auto diff(edge_ptr const& f, edge_ptr const& g) -> edge_ptr
     {
-        if (f == constant(0))
-        {
-            return constant(1);
-        }
+        assert(f);
+        assert(g);
 
-        if (f == constant(1))
+        // ∅ \ Q = ∅ || P \ P = ∅
+        if (f == constant(0) || f == g)
         {
             return constant(0);
         }
 
-        auto const x = f->ch()->br().x;
+        // P \ ∅ = P
+        if (g == constant(0))
+        {
+            return f;
+        }
 
-        auto hi = complement(f->ch()->br().hi);
-        auto lo = complement(f->ch()->br().lo);
-        return branch(x, std::move(hi), std::move(lo));
+        // P \ Q != Q \ P
+        detail::ite op{f, g, constant(0)};
+        if (auto const* const entry = cached(op))
+        {
+            return entry->get_result();
+        }
+
+        auto const x = top_var(f, g);
+        // P.top == x / Q.top == x
+        auto const ftop = !f->is_const() && f->ch()->br().x == x;
+        auto const gtop = !g->is_const() && g->ch()->br().x == x;
+
+        // if (P.top < Q.top) R <- Getnode(P.top, P0 \ Q, P1);
+        if (ftop && !gtop)
+        {
+            auto hi = cof(f, x, true);            // P1
+            auto lo = diff(cof(f, x, false), g);  // P0 \ Q
+
+            op.set_result(branch(x, std::move(hi), std::move(lo)));
+        }
+
+        // if (P.top > Q.top) R <- P \ Q0;
+        if (!ftop && gtop)
+            op.set_result(diff(f, cof(g, x, false)));
+
+        // if (P.top = Q.top) R <- Getnode(P.top, P0 \ Q0, P1 \ Q1);
+        if (ftop && gtop)
+        {
+            auto hi = diff(cof(f, x, true), cof(g, x, true));
+            auto lo = diff(cof(f, x, false), cof(g, x, false));
+
+            op.set_result(branch(x, std::move(hi), std::move(lo)));
+        }
+
+        return cache(std::move(op))->get_result();
+    }
+
+    // Complement: ~F = U \ F
+    auto complement(edge_ptr const& f) -> edge_ptr override
+    {
+        assert(f);
+
+        return diff(universe().f, f);
     }
 
     auto path_count(edge_ptr const& f) const noexcept -> double
@@ -582,8 +628,28 @@ inline auto zdd::is_one() const noexcept
 inline auto zdd::eval(std::vector<bool> const& as) const noexcept
 {
     assert(mgr);
+    assert(as.size() == mgr->var_count());
 
-    return mgr->eval(f, as);
+    // manager::eval ignoriert uebersprungene Ebenen (BDD: don't care), im ZDD bedeuten sie aber x = 0
+    auto g = f;
+    std::size_t hits = 0;  // Variablen mit Belegung 1, die auf dem Pfad liegen
+
+    while (!g->is_const())
+    {
+        auto const& br = g->ch()->br();
+        if (as[br.x])
+        {
+            ++hits;
+            g = br.hi;
+        }
+        else
+        {
+            g = br.lo;
+        }
+    }
+
+    // jede 1 der Belegung muss auf dem Pfad liegen, sonst wurde eine 0-Ebene uebersprungen
+    return zdd{g, mgr}.is_one() && hits == static_cast<std::size_t>(std::ranges::count(as, true));
 }
 
 inline auto zdd::size() const
