@@ -16,12 +16,13 @@
 #include <algorithm>    // std::ranges::transform
 #include <array>        // std::array
 #include <cassert>      // assert
+#include <cmath>        // std::ldexp
 #include <cstdint>      // std::int32_t
 #include <iostream>     // std::cout
 #include <ostream>      // std::ostream
 #include <string>       // std::string
 #include <string_view>  // std::string_view
-#include <utility>      // std::forward
+#include <utility>      // std::forward, std::pair, std::swap
 #include <vector>       // std::vector
 
 // *********************************************************************************************************************
@@ -296,25 +297,38 @@ class bdd_manager final : public detail::manager<bool, bool>
     {
         assert(f);
 
+        return std::ldexp(density(f).first, static_cast<int>(var_count()));  // fraction * 2^var_count()
+    }
+
+    // Fractions of all assignments that satisfy f and its complement. Counting fractions avoids 2^var_count(), which
+    // does not fit into 64 bits from 64 variables on. Carrying both polarities means a complemented edge swaps them
+    // instead of computing 2^var_count() - count, which cancels to the wrong result for large variable counts.
+    auto density(edge_ptr const& f) -> std::pair<double, double>
+    {
+        assert(f);
+
         if (f->is_const())
         {
-            return f == constant(0) ? 0 : static_cast<double>(1uz << var_count());  // 2^var_count()
+            return f == constant(0) ? std::pair{0.0, 1.0} : std::pair{1.0, 0.0};
         }
 
         detail::sharpsat op{f};
         if (auto const* const entry = cached(op))
         {
-            return entry->get_result();
+            return {entry->get_result(), entry->get_complement_result()};
         }
 
-        auto count = (sharpsat(f->ch()->br().hi) + sharpsat(f->ch()->br().lo)) / 2;
+        auto const hi = density(f->ch()->br().hi);
+        auto const lo = density(f->ch()->br().lo);
+        auto res = std::pair{(hi.first + lo.first) / 2, (hi.second + lo.second) / 2};
         if (f->weight())
         {  // complemented edge
-            count = static_cast<double>(1uz << var_count()) - count;
+            std::swap(res.first, res.second);
         }
 
-        op.set_result(count);
-        return cache(std::move(op))->get_result();
+        op.set_result(res.first, res.second);
+        auto const* const entry = cache(std::move(op));
+        return {entry->get_result(), entry->get_complement_result()};
     }
 
     auto simplify(edge_ptr const& f, edge_ptr& g, edge_ptr& h) const noexcept
