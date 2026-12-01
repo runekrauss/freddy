@@ -140,7 +140,10 @@ def build_ltsmin(src: Path, metadd: Path, freddy: Path, jobs: int) -> Path:
         sh(["./ltsminreconf"], cwd=src)
     # LTSmin's configure expects FrEDDY's headers where MetaDD downloads them
     # (build/_deps/freddy-src), which the source override leaves empty.
-    options = [f"--with-metadd-dir={metadd}", f"CPPFLAGS=-I{freddy / 'include'}"]
+    # --without-spins: configure enables the SpinS front end wherever Java and
+    # Ant are installed, as on GitHub's runners, and then needs the spins
+    # submodule, which the benchmark does not check out.
+    options = [f"--with-metadd-dir={metadd}", f"CPPFLAGS=-I{freddy / 'include'}", "--without-spins"]
     status = src / "config.status"
     if not status.exists() or not all(o in status.read_text(errors="replace") for o in options):
         sh(["./configure", *options], cwd=src)
