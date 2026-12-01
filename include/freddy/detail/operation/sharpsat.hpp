@@ -56,6 +56,23 @@ class sharpsat final : public operation  // sharp satisfiability problem
         result = res;
     }
 
+    // for DDs that count both polarities of a node at once, so that a complemented edge needs no subtraction
+    [[nodiscard]] auto get_complement_result() const noexcept
+    {
+        assert(!std::isnan(complement_result));
+
+        return complement_result;
+    }
+
+    auto set_result(double const res, double const complement_res) noexcept
+    {
+        assert(complement_res >= 0);
+        assert(std::isnan(complement_result));
+
+        set_result(res);
+        complement_result = complement_res;
+    }
+
   private:
     [[nodiscard]] auto hash() const noexcept -> std::size_t override
     {
@@ -70,6 +87,8 @@ class sharpsat final : public operation  // sharp satisfiability problem
     edge<EWeight, NValue>* f;  // #SAT instance
 
     double result{std::numeric_limits<double>::quiet_NaN()};  // #SAT result, where NaN is the sentinel
+
+    double complement_result{std::numeric_limits<double>::quiet_NaN()};  // #SAT result of the complement, if counted
 };
 
 }  // namespace freddy::detail

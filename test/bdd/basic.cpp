@@ -7,6 +7,7 @@
 #include <freddy/config.hpp>  // config
 #include <freddy/dd/bdd.hpp>  // bdd_manager
 
+#include <cmath>    // std::ldexp
 #include <sstream>  // std::ostringstream
 #include <vector>   // std::vector
 
@@ -217,4 +218,40 @@ TEST_CASE("BDD solves #SAT", "[basic]")
     bdd_manager mgr{{.utable_size_hint = 25, .cache_size_hint = 3'359, .init_var_cap = 3}};
 
     CHECK(((mgr.var() & mgr.var()) | ~mgr.var()).sharpsat() == 5);
+}
+
+TEST_CASE("BDD solves #SAT beyond 64 variables", "[basic]")
+{
+    bdd_manager mgr{{.utable_size_hint = 25, .cache_size_hint = 3'359, .init_var_cap = 70}};
+    std::vector<bdd> xs;
+    xs.reserve(70);
+    for (auto i = 0; i < 70; ++i)
+    {
+        xs.push_back(mgr.var());
+    }
+
+    CHECK(mgr.one().sharpsat() == std::ldexp(1.0, 70));
+    CHECK(xs[0].sharpsat() == std::ldexp(1.0, 69));
+
+    // only the all-zero assignment, reached through a complemented edge
+    auto some = mgr.zero();
+    for (auto const& x : xs)
+    {
+        some |= x;
+    }
+    CHECK((~some).sharpsat() == 1);
+
+    // few models among many variables, with complemented edges throughout the parity chain
+    auto sparse = mgr.one();
+    for (auto i = 0; i < 60; ++i)
+    {
+        sparse &= ~xs[i];
+    }
+    auto parity = mgr.zero();
+    for (auto i = 61; i < 70; ++i)
+    {
+        parity ^= xs[i];
+    }
+    CHECK((sparse & parity).sharpsat() == 512);  // x60 free, 256 odd assignments of x61..x69
+    CHECK((sparse & ~parity).sharpsat() == 512);
 }

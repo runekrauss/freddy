@@ -16,12 +16,13 @@
 #include <algorithm>    // std::ranges::transform
 #include <array>        // std::array
 #include <cassert>      // assert
+#include <cmath>        // std::ldexp
 #include <cstdint>      // std::int32_t
 #include <iostream>     // std::cout
 #include <ostream>      // std::ostream
 #include <string>       // std::string
 #include <string_view>  // std::string_view
-#include <utility>      // std::forward
+#include <utility>      // std::forward, std::pair, std::swap
 #include <vector>       // std::vector
 
 // *********************************************************************************************************************
@@ -296,25 +297,38 @@ class bdd_manager final : public detail::manager<bool, bool>
     {
         assert(f);
 
+        return std::ldexp(density(f).first, static_cast<int>(var_count()));  // fraction * 2^var_count()
+    }
+
+    // Fractions of all assignments that satisfy f and its complement. Counting fractions avoids 2^var_count(), which
+    // does not fit into 64 bits from 64 variables on. Carrying both polarities means a complemented edge swaps them
+    // instead of computing 2^var_count() - count, which cancels to the wrong result for large variable counts.
+    auto density(edge_ptr const& f) -> std::pair<double, double>
+    {
+        assert(f);
+
         if (f->is_const())
         {
-            return f == constant(0) ? 0 : static_cast<double>(1uz << var_count());  // 2^var_count()
+            return f == constant(0) ? std::pair{0.0, 1.0} : std::pair{1.0, 0.0};
         }
 
         detail::sharpsat op{f};
         if (auto const* const entry = cached(op))
         {
-            return entry->get_result();
+            return {entry->get_result(), entry->get_complement_result()};
         }
 
-        auto count = (sharpsat(f->ch()->br().hi) + sharpsat(f->ch()->br().lo)) / 2;
+        auto const hi = density(f->ch()->br().hi);
+        auto const lo = density(f->ch()->br().lo);
+        auto res = std::pair{(hi.first + lo.first) / 2, (hi.second + lo.second) / 2};
         if (f->weight())
         {  // complemented edge
-            count = static_cast<double>(1uz << var_count()) - count;
+            std::swap(res.first, res.second);
         }
 
-        op.set_result(count);
-        return cache(std::move(op))->get_result();
+        op.set_result(res.first, res.second);
+        auto const* const entry = cache(std::move(op));
+        return {entry->get_result(), entry->get_complement_result()};
     }
 
     auto simplify(edge_ptr const& f, edge_ptr& g, edge_ptr& h) const noexcept
@@ -393,22 +407,6 @@ class bdd_manager final : public detail::manager<bool, bool>
         return w != val;  // XOR
     }
 
-    auto branch(var_index const x, edge_ptr&& hi, edge_ptr&& lo) -> edge_ptr override
-    {
-        assert(x < var_count());
-        assert(hi);
-        assert(lo);
-
-        if (hi == lo)  // redundancy rule
-        {
-            return hi;  // without limitation of generality
-        }
-
-        // normalization
-        auto const w = lo->weight();
-        return uedge(w, unode(x, !w ? std::move(hi) : complement(hi), !w ? std::move(lo) : complement(lo)));
-    }
-
     [[nodiscard]] auto comb(bool const& w1, bool const& w2) const noexcept -> bool override
     {
         return w1 != w2;
@@ -455,9 +453,24 @@ class bdd_manager final : public detail::manager<bool, bool>
         return cache(std::move(op))->get_result();
     }
 
+    auto denorm_high(edge_ptr const& f) -> edge_ptr override
+    {
+        return apply(f->weight(), f->ch()->br().hi);
+    }
+
+    auto denorm_low(edge_ptr const& f) -> edge_ptr override
+    {
+        return apply(f->weight(), f->ch()->br().lo);
+    }
+
     auto disj(edge_ptr const& f, edge_ptr const& g) -> edge_ptr override
     {
         return complement(conj(complement(f), complement(g)));
+    }
+
+    [[nodiscard]] auto expanded(edge_ptr const& f, bool, expansion) const noexcept -> edge_ptr override
+    {
+        return f;
     }
 
     auto ite(edge_ptr f, edge_ptr g, edge_ptr h) -> edge_ptr override
@@ -514,9 +527,39 @@ class bdd_manager final : public detail::manager<bool, bool>
         return conj(f, g);
     }
 
+    [[nodiscard]] auto norm_high(edge_ptr const& hi, bool const w, expansion) -> edge_ptr override
+    {
+        return apply(w, hi);
+    }
+
+    [[nodiscard]] auto norm_is_needed(edge_ptr const&, edge_ptr const& lo) const noexcept -> bool override
+    {
+        return lo->weight();
+    }
+
+    [[nodiscard]] auto norm_low(edge_ptr const& lo, bool const w, expansion) -> edge_ptr override
+    {
+        return apply(w, lo);
+    }
+
+    [[nodiscard]] auto norm_weight(edge_ptr const&, edge_ptr const& lo) const noexcept -> bool override
+    {
+        return lo->weight();
+    }
+
     auto plus(edge_ptr f, edge_ptr g) -> edge_ptr override
     {
         return antiv(f, g);
+    }
+
+    [[nodiscard]] auto reduced(edge_ptr const& hi, edge_ptr const&, expansion) noexcept -> edge_ptr override
+    {
+        return hi;  // without limitation of generality
+    }
+
+    [[nodiscard]] auto reducible(edge_ptr const& hi, edge_ptr const& lo, expansion) const noexcept -> bool override
+    {  // redundancy rule
+        return hi == lo;
     }
 
     [[nodiscard]] auto regw() const noexcept -> bool override
