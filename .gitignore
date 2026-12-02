@@ -5,6 +5,9 @@ build/
 
 # Whitelist
 !.github/**/*.yml
+!/benchmark/*.md
+!/benchmark/*.py
+!/benchmark/circuits/*.aig
 !include/**/*.hpp
 !test/**/*.cpp
 !/.clang-format

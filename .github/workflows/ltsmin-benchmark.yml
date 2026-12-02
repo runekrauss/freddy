@@ -1,0 +1,154 @@
+name: LTSmin Benchmark
+
+# Checks a change for performance regressions in a real application: symbolic
+# reachability in the LTSmin model checker, which uses FrEDDY through MetaDD.
+# The job builds LTSmin twice, against the base commit and against the
+# change, runs both on the same runner and compares CPU time, peak memory and
+# results. See benchmark/README.md.
+
+on:
+  # Every pull request, so the job can be a required check: a workflow left
+  # out by a paths filter never reports and would block the merge. The job
+  # itself skips the benchmark when nothing relevant changed.
+  pull_request:
+  push:
+    branches: [main, performance-optimization]
+    paths:
+      - '.github/workflows/ltsmin-benchmark.yml'
+      - 'CMakeLists.txt'
+      - 'benchmark/**'
+      - 'include/**'
+  workflow_dispatch: # manual run: compare the chosen branch with a base
+    inputs:
+      base:
+        description: 'FrEDDY commit, branch or tag to compare with'
+        required: false
+        default: 'HEAD^1'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # MetaDD and LTSmin are private: reading them needs the deploy keys below.
+  # Repository variables of the same name override the defaults.
+  METADD_REPOSITORY: ${{ vars.METADD_REPOSITORY || 'totalwert/MetaDD' }}
+  METADD_REF: ${{ vars.METADD_REF || 'main' }}
+  LTSMIN_REPOSITORY: ${{ vars.LTSMIN_REPOSITORY || 'totalwert/ltsmin' }}
+  LTSMIN_REF: ${{ vars.LTSMIN_REF || 'master' }}
+  # A pull request is checked out as its merge commit, whose first parent
+  # is the target branch; after a push, HEAD^1 is the previous commit.
+  BASE: ${{ inputs.base || 'HEAD^1' }}
+  RESULTS: ${{ github.workspace }}/ltsmin-bench-results
+
+jobs:
+  benchmark:
+    name: FrEDDY in LTSmin (base vs. change)
+    runs-on: ubuntu-24.04 # GCC 13 for C++23
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out FrEDDY
+        uses: actions/checkout@v6
+        with:
+          path: freddy
+          fetch-depth: 0 # the base commit is needed too
+          persist-credentials: false
+
+      - name: Check for relevant changes
+        id: changes
+        working-directory: freddy
+        run: |
+          if git diff --quiet "$BASE" HEAD -- include CMakeLists.txt benchmark .github/workflows/ltsmin-benchmark.yml; then
+            echo "relevant=false" >> "$GITHUB_OUTPUT"
+            msg="Skipped: nothing in include/, CMakeLists.txt, benchmark/ or this workflow changed since $BASE."
+            echo "::notice::$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Secrets are not passed to pull requests from forks; skip rather than
+      # fail there, as the contributor cannot do anything about it.
+      - name: Check access to MetaDD and LTSmin
+        id: access
+        if: steps.changes.outputs.relevant == 'true'
+        env:
+          METADD_KEY: ${{ secrets.METADD_DEPLOY_KEY }}
+          LTSMIN_KEY: ${{ secrets.LTSMIN_DEPLOY_KEY }}
+        run: |
+          if [ -n "$METADD_KEY" ] && [ -n "$LTSMIN_KEY" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            msg="Skipped: no access to the private MetaDD and LTSmin repositories (secrets METADD_DEPLOY_KEY and LTSMIN_DEPLOY_KEY are not available, e.g. for a pull request from a fork)."
+            echo "::notice::$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Check out MetaDD
+        if: steps.access.outputs.ok == 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.METADD_REPOSITORY }}
+          ref: ${{ env.METADD_REF }}
+          ssh-key: ${{ secrets.METADD_DEPLOY_KEY }}
+          path: metadd
+          fetch-depth: 0 # the benchmark clones from here; shallow sources break its updates
+          persist-credentials: false
+
+      - name: Check out LTSmin
+        if: steps.access.outputs.ok == 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.LTSMIN_REPOSITORY }}
+          ref: ${{ env.LTSMIN_REF }}
+          ssh-key: ${{ secrets.LTSMIN_DEPLOY_KEY }}
+          path: ltsmin
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install build dependencies
+        if: steps.access.outputs.ok == 'true'
+        run: >
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          build-essential cmake git python3 autoconf automake libtool libltdl-dev
+          pkg-config bison flex zlib1g-dev libpopt-dev libgmp-dev
+
+      - name: Note MetaDD and LTSmin commits
+        if: steps.access.outputs.ok == 'true'
+        id: revs
+        run: |
+          echo "metadd=$(git -C metadd rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "ltsmin=$(git -C ltsmin rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # MetaDD's dependencies and LTSmin take a while to download and build
+      # from scratch; only the FrEDDY parts change between runs.
+      - name: Cache MetaDD and LTSmin builds
+        if: steps.access.outputs.ok == 'true'
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/freddy-ltsmin-bench
+          key: ltsmin-bench-${{ runner.os }}-${{ steps.revs.outputs.metadd }}-${{ steps.revs.outputs.ltsmin }}
+          restore-keys: ltsmin-bench-${{ runner.os }}-
+
+      - name: Run the benchmark
+        if: steps.access.outputs.ok == 'true'
+        working-directory: freddy
+        run: >
+          python3 benchmark/ltsmin_bench.py ab --base "$BASE"
+          --metadd-repo ../metadd --ltsmin-repo ../ltsmin
+          --warmup 1 --repetitions 3 --timeout 180
+          --output-dir "$RESULTS" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always() && steps.access.outputs.ok == 'true'
+        continue-on-error: true # the verdict is the benchmark's, not the upload's
+        uses: actions/upload-artifact@v4
+        with:
+          name: ltsmin-benchmark
+          path: ${{ env.RESULTS }}/*.json
+          if-no-files-found: ignore
