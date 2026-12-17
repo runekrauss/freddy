@@ -101,14 +101,19 @@ class edge final
         return ::operator new(sz);
     }
 
-    static auto operator delete(void* const p, std::size_t const sz) noexcept -> void
+    static auto operator delete(void* const ptr) noexcept -> void
+    {
+        edge_pool().deallocate(ptr);
+    }
+
+    static auto operator delete(void* const ptr, std::size_t const sz) noexcept -> void
     {
         if (sz == sizeof(edge))
         {
-            edge_pool().deallocate(p);
+            edge_pool().deallocate(ptr);
             return;
         }
-        ::operator delete(p);
+        ::operator delete(ptr);
     }
 
   private:

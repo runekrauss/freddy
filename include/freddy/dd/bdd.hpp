@@ -12,6 +12,7 @@
 
 #include <algorithm>    // std::ranges::transform
 #include <array>        // std::array
+#include <bit>          // std::bit_cast
 #include <cassert>      // assert
 #include <cstdint>      // std::int32_t
 #include <iostream>     // std::cout
@@ -251,8 +252,13 @@ class bdd_manager final : public detail::manager<bool, bool>
     static auto transform(std::vector<bdd> const& gs) -> std::vector<edge_ptr>
     {
         std::vector<edge_ptr> fs(gs.size());
-        std::ranges::transform(gs, fs.begin(), [](auto const& g) { return g.f; });
+        std::ranges::transform(gs, fs.begin(), [](auto const& g) -> edge_ptr { return g.f; });
         return fs;
+    }
+
+    static auto ptr_key(node const* const n, bool const neg = false) noexcept -> std::uintptr_t
+    {
+        return std::bit_cast<std::uintptr_t>(n) | static_cast<std::uintptr_t>(neg);
     }
 
     auto antiv_rec(node* const fn, node* const gn) -> edge_ptr
@@ -270,8 +276,8 @@ class bdd_manager final : public detail::manager<bool, bool>
             return uedge(false, node_ptr{fn});
         }
 
-        auto kf = reinterpret_cast<std::uintptr_t>(fn);
-        auto kg = reinterpret_cast<std::uintptr_t>(gn);
+        auto kf = ptr_key(fn);
+        auto kg = ptr_key(gn);
         if (kf > kg)
         {
             std::swap(kf, kg);
@@ -441,8 +447,8 @@ class bdd_manager final : public detail::manager<bool, bool>
             return fflip ? uedge(fneg, fe->ch()) : edge_ptr{fe};
         }
 
-        auto kf = reinterpret_cast<std::uintptr_t>(fn) | static_cast<std::uintptr_t>(fneg);
-        auto kg = reinterpret_cast<std::uintptr_t>(gn) | static_cast<std::uintptr_t>(gneg);
+        auto kf = ptr_key(fn, fneg);
+        auto kg = ptr_key(gn, gneg);
         if (kf > kg)
         {
             std::swap(kf, kg);
@@ -491,80 +497,70 @@ class bdd_manager final : public detail::manager<bool, bool>
         return complement(conj_rec(f.get(), true, g.get(), true));
     }
 
-    auto ite_rec(edge* const fe, bool fflip, edge* ge, bool gflip, edge* he, bool hflip) -> edge_ptr
+    auto materialize(edge* const e, bool const flip, bool const neg) -> edge_ptr
     {
-        bool fneg = (fe->weight() != fflip);
-        bool gneg = (ge->weight() != gflip);
-        bool hneg = (he->weight() != hflip);
-        auto* const fn = fe->ch().get();
-        auto* gn = ge->ch().get();
-        auto* hn = he->ch().get();
+        return flip ? uedge(neg, e->ch()) : edge_ptr{e};
+    }
 
-        // terminal cases
+    [[nodiscard]] auto ite_top_var(var_index const fx, var_index const gx, var_index const hx) const noexcept
+        -> var_index
+    {
+        auto x = fx;
+        auto xl = var_level(fx);
+        if (auto const gl = var_level(gx); gl < xl)
+        {
+            x = gx;
+            xl = gl;
+        }
+        if (var_level(hx) < xl)
+        {
+            x = hx;
+        }
+        return x;
+    }
+
+    auto ite_terminal(edge* const fe, bool const fflip, edge* const ge, bool const gflip, edge* const he,
+                      bool const hflip) -> edge_ptr
+    {
+        bool const fneg = (fe->weight() != fflip);
+        bool const gneg = (ge->weight() != gflip);
+        bool const hneg = (he->weight() != hflip);
+        auto const* const fn = fe->ch().get();
+        auto const* const gn = ge->ch().get();
+        auto const* const hn = he->ch().get();
+
         if (fn->is_const())
         {
-            if (!fneg)
-            {
-                return hflip ? uedge(hneg, he->ch()) : edge_ptr{he};
-            }
-            return gflip ? uedge(gneg, ge->ch()) : edge_ptr{ge};
+            return fneg ? materialize(ge, gflip, gneg) : materialize(he, hflip, hneg);
         }
         if (gn == hn && gneg == hneg)
         {
-            return gflip ? uedge(gneg, ge->ch()) : edge_ptr{ge};
+            return materialize(ge, gflip, gneg);
         }
         if (gn->is_const() && hn->is_const())
         {
-            if (gneg)
-            {
-                return fflip ? uedge(fneg, fe->ch()) : edge_ptr{fe};
-            }
-            return !fflip ? uedge(!fneg, fe->ch()) : edge_ptr{fe};
+            return gneg ? materialize(fe, fflip, fneg) : materialize(fe, !fflip, !fneg);
         }
+        return {};
+    }
 
-        // Canonicalize f to regular: ite(~f, g, h) == ite(f, h, g).
-        if (fneg)
-        {
-            std::swap(ge, he);
-            std::swap(gflip, hflip);
-            std::swap(gn, hn);
-            std::swap(gneg, hneg);
-            fflip = fe->weight();
-            fneg = false;
-        }
+    auto ite_binary_case(edge* const fe, bool const fflip, edge* const ge, bool const gflip, edge* const he,
+                         bool const hflip) -> edge_ptr
+    {
+        auto* const fn = fe->ch().get();
+        auto* const gn = ge->ch().get();
+        auto* const hn = he->ch().get();
+        bool const gneg = (ge->weight() != gflip);
+        bool const hneg = (he->weight() != hflip);
 
-        // Reduce 2-operand special cases to polarity-propagating conj_rec / antiv_rec.
-        if (gn == fn)
+        if (gn == fn || gn->is_const())
         {
-            if (!gneg)
-            {
-                return complement(conj_rec(fe, !fflip, he, !hflip));
-            }
-            return conj_rec(fe, !fflip, he, hflip);
+            bool const g_is_one = (gn == fn) ? !gneg : gneg;
+            return g_is_one ? complement(conj_rec(fe, !fflip, he, !hflip)) : conj_rec(fe, !fflip, he, hflip);
         }
-        if (hn == fn)
+        if (hn == fn || hn->is_const())
         {
-            if (!hneg)
-            {
-                return conj_rec(fe, fflip, ge, gflip);
-            }
-            return complement(conj_rec(fe, fflip, ge, !gflip));
-        }
-        if (gn->is_const())
-        {
-            if (gneg)
-            {
-                return complement(conj_rec(fe, !fflip, he, !hflip));
-            }
-            return conj_rec(fe, !fflip, he, hflip);
-        }
-        if (hn->is_const())
-        {
-            if (hneg)
-            {
-                return complement(conj_rec(fe, fflip, ge, !gflip));
-            }
-            return conj_rec(fe, fflip, ge, gflip);
+            return hneg ? complement(conj_rec(fe, fflip, ge, !gflip)) : conj_rec(fe, fflip, ge, gflip);
         }
         if (gn == hn)
         {
@@ -572,20 +568,45 @@ class bdd_manager final : public detail::manager<bool, bool>
             auto res = antiv_rec(fn, gn);
             return !gneg ? complement(res) : res;
         }
+        return {};
+    }
+
+    auto ite_rec(edge* const fe, bool fflip, edge* ge, bool gflip, edge* he, bool hflip) -> edge_ptr
+    {
+        if (auto term = ite_terminal(fe, fflip, ge, gflip, he, hflip))
+        {
+            return term;
+        }
+
+        // Canonicalize f to regular: ite(~f, g, h) == ite(f, h, g).
+        if (fe->weight() != fflip)
+        {
+            std::swap(ge, he);
+            std::swap(gflip, hflip);
+            fflip = fe->weight();
+        }
+
+        if (auto bin = ite_binary_case(fe, fflip, ge, gflip, he, hflip))
+        {
+            return bin;
+        }
 
         // Pull complement out of g: ite(f, ~g, h) == ~ite(f, g, ~h).
-        bool const out_neg = gneg;
+        bool const out_neg = (ge->weight() != gflip);
         if (out_neg)
         {
             gflip = !gflip;
-            gneg = false;
             hflip = !hflip;
-            hneg = !hneg;
         }
 
-        auto const kf = reinterpret_cast<std::uintptr_t>(fn);
-        auto const kg = reinterpret_cast<std::uintptr_t>(gn);
-        auto const kh = reinterpret_cast<std::uintptr_t>(hn) | static_cast<std::uintptr_t>(hneg);
+        auto* const fn = fe->ch().get();
+        auto* const gn = ge->ch().get();
+        auto* const hn = he->ch().get();
+        bool const hneg = (he->weight() != hflip);
+
+        auto const kf = ptr_key(fn);
+        auto const kg = ptr_key(gn);
+        auto const kh = ptr_key(hn, hneg);
 
         if (auto* const hit = cached_tern(detail::op_kind::ITE, kf, kg, kh))
         {
@@ -595,29 +616,16 @@ class bdd_manager final : public detail::manager<bool, bool>
         auto const fx = fn->br().x;
         auto const gx = gn->br().x;
         auto const hx = hn->br().x;
-        auto const fl = var_level(fx);
-        auto const gl = var_level(gx);
-        auto const hl = var_level(hx);
-        auto const x = (fl <= gl) ? (fl <= hl ? fx : hx) : (gl <= hl ? gx : hx);
+        auto const x = ite_top_var(fx, gx, hx);
 
         bool const f_at_x = (fx == x);
         bool const g_at_x = (gx == x);
         bool const h_at_x = (hx == x);
 
-        auto* const f_hi = f_at_x ? fn->br().hi.get() : fe;
-        auto* const f_lo = f_at_x ? fn->br().lo.get() : fe;
-        bool const f_cflip = f_at_x ? false : fflip;
-
-        auto* const g_hi = g_at_x ? gn->br().hi.get() : ge;
-        auto* const g_lo = g_at_x ? gn->br().lo.get() : ge;
-        bool const g_cflip = g_at_x ? false : gflip;
-
-        auto* const h_hi = h_at_x ? hn->br().hi.get() : he;
-        auto* const h_lo = h_at_x ? hn->br().lo.get() : he;
-        bool const h_cflip = h_at_x ? hneg : hflip;
-
-        auto hi = ite_rec(f_hi, f_cflip, g_hi, g_cflip, h_hi, h_cflip);
-        auto lo = ite_rec(f_lo, f_cflip, g_lo, g_cflip, h_lo, h_cflip);
+        auto hi = ite_rec(f_at_x ? fn->br().hi.get() : fe, f_at_x ? false : fflip, g_at_x ? gn->br().hi.get() : ge,
+                          g_at_x ? false : gflip, h_at_x ? hn->br().hi.get() : he, h_at_x ? hneg : hflip);
+        auto lo = ite_rec(f_at_x ? fn->br().lo.get() : fe, f_at_x ? false : fflip, g_at_x ? gn->br().lo.get() : ge,
+                          g_at_x ? false : gflip, h_at_x ? hn->br().lo.get() : he, h_at_x ? hneg : hflip);
 
         auto res = branch(x, std::move(hi), std::move(lo));
         cache_tern(detail::op_kind::ITE, kf, kg, kh, res.get());

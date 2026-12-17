@@ -22,6 +22,7 @@
 
 #include <algorithm>    // std::ranges::fold_left
 #include <array>        // std::array
+#include <bit>          // std::bit_cast
 #include <cassert>      // assert
 #include <cmath>        // std::ceil
 #include <concepts>     // std::same_as
@@ -722,125 +723,9 @@ class manager
         }
 
         auto const reg = regw();
-        auto combine_shannon = [&](edge_ptr const& cond, edge_ptr&& hi, edge_ptr&& lo) -> edge_ptr {
-            if (hi == lo)
-            {
-                return std::move(hi);
-            }
-            if (cond == consts[1])
-            {
-                return std::move(hi);
-            }
-            if (cond == consts[0])
-            {
-                return std::move(lo);
-            }
-            if (!cond->is_const())
-            {
-                auto const y = cond->v->inner.x;
-                if (vlist[y].t == expansion::S && cond->v->inner.hi == consts[1] && cond->v->inner.lo == consts[0])
-                {
-                    auto const yl = var2lvl[y];
-                    if ((hi->is_const() || var2lvl[hi->v->inner.x] > yl) &&
-                        (lo->is_const() || var2lvl[lo->v->inner.x] > yl))
-                    {
-                        if (cond->w == reg)
-                        {
-                            return branch(y, std::move(hi), std::move(lo));
-                        }
-                        if constexpr (std::is_same_v<EWeight, bool>)
-                        {
-                            return branch(y, std::move(lo), std::move(hi));
-                        }
-                    }
-                }
-            }
-            if constexpr (std::is_same_v<EWeight, bool> && std::is_same_v<NValue, bool>)
-            {
-                return ite(cond, std::move(hi), std::move(lo));
-            }
-            else
-            {
-                return plus(mul(std::move(hi), cond), mul(std::move(lo), complement(cond)));
-            }
-        };
-
         // Every visited node* is a descendant of the live root f, so it cannot be collected during this call.
         boost::unordered_flat_map<node*, edge_ptr> memo;
-        auto rec = [&](auto const& self, edge_ptr const& e) -> edge_ptr {
-            if (e->is_const() || var2lvl[e->v->inner.x] > max_lvl)
-            {
-                return e;
-            }
-
-            if (auto const it = memo.find(e->v.get()); it != memo.end())
-            {
-                return e->w == reg ? it->second : apply(e->w, it->second);
-            }
-
-            auto const x = e->v->inner.x;
-            edge_ptr res;
-            if (auto const& g = map[x])
-            {
-                switch (vlist[x].t)
-                {
-                    case expansion::S:
-                    {
-                        if (g == consts[1])
-                        {
-                            res = self(self, e->v->inner.hi);
-                        }
-                        else if (g == consts[0])
-                        {
-                            res = self(self, e->v->inner.lo);
-                        }
-                        else
-                        {
-                            res = combine_shannon(g, self(self, e->v->inner.hi), self(self, e->v->inner.lo));
-                        }
-                        break;
-                    }
-                    case expansion::pD:
-                    {
-                        res = plus(mul(self(self, e->v->inner.hi), g), self(self, e->v->inner.lo));
-                        break;
-                    }
-                    case expansion::nD:
-                    {
-                        res = plus(mul(self(self, e->v->inner.hi), complement(g)), self(self, e->v->inner.lo));
-                        break;
-                    }
-                    default: assert(false); std::unreachable();
-                }
-            }
-            else
-            {
-                switch (vlist[x].t)
-                {
-                    case expansion::S:
-                    {
-                        res = combine_shannon(vars[x], self(self, e->v->inner.hi), self(self, e->v->inner.lo));
-                        break;
-                    }
-                    case expansion::pD:
-                    {
-                        res = plus(mul(vars[x], self(self, e->v->inner.hi)), self(self, e->v->inner.lo));
-                        break;
-                    }
-                    case expansion::nD:
-                    {
-                        res = plus(mul(complement(vars[x]), self(self, e->v->inner.hi)), self(self, e->v->inner.lo));
-                        break;
-                    }
-                    default: assert(false); std::unreachable();
-                }
-            }
-
-            memo.emplace(e->v.get(), res);
-            return e->w == reg ? res : apply(e->w, res);
-        };
-
-        return rec(rec, f);
+        return compose_rec(f, map, max_lvl, reg, memo);
     }
 
     auto compose(edge_ptr const& f, var_index const x, edge_ptr const& g) -> edge_ptr
@@ -869,44 +754,7 @@ class manager
 
         auto const reg = regw();
         boost::unordered_flat_map<node_ptr, edge_ptr> memo;
-        auto rec = [&](auto const& self, edge_ptr const& e) -> edge_ptr {
-            if (e->is_const() || var2lvl[e->v->inner.x] > max_lvl)
-            {
-                return e;
-            }
-
-            if (auto const it = memo.find(e->v); it != memo.end())
-            {
-                return e->w == reg ? it->second : apply(e->w, it->second);
-            }
-
-            auto const x = e->v->inner.x;
-            edge_ptr res;
-            if (vals[x] != -1)
-            {
-                bool const a = (vals[x] != 0);
-                switch (vlist[x].t)
-                {
-                    case expansion::S: res = self(self, a ? e->v->inner.hi : e->v->inner.lo); break;
-                    case expansion::pD:
-                        res = self(self, a ? plus(e->v->inner.hi, e->v->inner.lo) : e->v->inner.lo);
-                        break;
-                    case expansion::nD:
-                        res = self(self, a ? e->v->inner.lo : plus(e->v->inner.hi, e->v->inner.lo));
-                        break;
-                    default: assert(false); std::unreachable();
-                }
-            }
-            else
-            {
-                res = branch(x, self(self, e->v->inner.hi), self(self, e->v->inner.lo));
-            }
-
-            memo.emplace(e->v, res);
-            return e->w == reg ? res : apply(e->w, res);
-        };
-
-        return rec(rec, f);
+        return restr_rec(f, vals, max_lvl, reg, memo);
     }
 
     auto restr(edge_ptr const& f, var_index const x, bool const a) -> edge_ptr
@@ -1012,6 +860,248 @@ class manager
   private:
     using computed_table = detail::op_cache;  // CT
 
+    [[nodiscard]] auto is_shannon_var_above(edge_ptr const& cond, edge_ptr const& hi, edge_ptr const& lo) const noexcept
+        -> bool
+    {
+        if (cond->is_const())
+        {
+            return false;
+        }
+        auto const y = cond->v->inner.x;
+        if (vlist[y].t != expansion::S || cond->v->inner.hi != consts[1] || cond->v->inner.lo != consts[0])
+        {
+            return false;
+        }
+        auto const y_lvl = var2lvl[y];
+        return (hi->is_const() || var2lvl[hi->v->inner.x] > y_lvl) &&
+               (lo->is_const() || var2lvl[lo->v->inner.x] > y_lvl);
+    }
+
+    auto compose_combine_shannon(edge_ptr const& cond, edge_ptr&& hi, edge_ptr&& lo, EWeight const& reg) -> edge_ptr
+    {
+        if (hi == lo || cond == consts[1])
+        {
+            return std::move(hi);
+        }
+        if (cond == consts[0])
+        {
+            return std::move(lo);
+        }
+        if (is_shannon_var_above(cond, hi, lo))
+        {
+            auto const y = cond->v->inner.x;
+            if (cond->w == reg)
+            {
+                return branch(y, std::move(hi), std::move(lo));
+            }
+            if constexpr (std::is_same_v<EWeight, bool>)
+            {
+                return branch(y, std::move(lo), std::move(hi));
+            }
+        }
+        if constexpr (std::is_same_v<EWeight, bool> && std::is_same_v<NValue, bool>)
+        {
+            return ite(cond, std::move(hi), std::move(lo));
+        }
+        else
+        {
+            return plus(mul(std::move(hi), cond), mul(std::move(lo), complement(cond)));
+        }
+    }
+
+    auto compose_step(var_index const x, edge_ptr const& cond, edge_ptr&& hi, edge_ptr&& lo, EWeight const& reg)
+        -> edge_ptr
+    {
+        switch (vlist[x].t)
+        {
+            case expansion::S: return compose_combine_shannon(cond, std::move(hi), std::move(lo), reg);
+            case expansion::pD: return plus(mul(std::move(hi), cond), std::move(lo));
+            case expansion::nD: return plus(mul(std::move(hi), complement(cond)), std::move(lo));
+            default: assert(false); std::unreachable();
+        }
+    }
+
+    auto compose_rec(edge_ptr const& e, std::vector<edge_ptr> const& map, var_index const max_lvl, EWeight const& reg,
+                     boost::unordered_flat_map<node*, edge_ptr>& memo) -> edge_ptr
+    {
+        if (e->is_const() || var2lvl[e->v->inner.x] > max_lvl)
+        {
+            return e;
+        }
+        if (auto const it = memo.find(e->v.get()); it != memo.end())
+        {
+            return e->w == reg ? it->second : apply(e->w, it->second);
+        }
+
+        auto const x = e->v->inner.x;
+        auto const& cond = map[x] ? map[x] : vars[x];
+        edge_ptr res;
+        if (vlist[x].t == expansion::S && cond == consts[1])
+        {
+            res = compose_rec(e->v->inner.hi, map, max_lvl, reg, memo);
+        }
+        else if (vlist[x].t == expansion::S && cond == consts[0])
+        {
+            res = compose_rec(e->v->inner.lo, map, max_lvl, reg, memo);
+        }
+        else
+        {
+            auto hi = compose_rec(e->v->inner.hi, map, max_lvl, reg, memo);
+            auto lo = compose_rec(e->v->inner.lo, map, max_lvl, reg, memo);
+            res = compose_step(x, cond, std::move(hi), std::move(lo), reg);
+        }
+
+        memo.emplace(e->v.get(), res);
+        return e->w == reg ? res : apply(e->w, res);
+    }
+
+    auto restr_assigned_child(var_index const x, bool const a, node const& v) -> edge_ptr
+    {
+        switch (vlist[x].t)
+        {
+            case expansion::S: return a ? v.inner.hi : v.inner.lo;
+            case expansion::pD: return a ? plus(v.inner.hi, v.inner.lo) : v.inner.lo;
+            case expansion::nD: return a ? v.inner.lo : plus(v.inner.hi, v.inner.lo);
+            default: assert(false); std::unreachable();
+        }
+    }
+
+    auto restr_rec(edge_ptr const& e, std::vector<std::int8_t> const& vals, var_index const max_lvl, EWeight const& reg,
+                   boost::unordered_flat_map<node_ptr, edge_ptr>& memo) -> edge_ptr
+    {
+        if (e->is_const() || var2lvl[e->v->inner.x] > max_lvl)
+        {
+            return e;
+        }
+        if (auto const it = memo.find(e->v); it != memo.end())
+        {
+            return e->w == reg ? it->second : apply(e->w, it->second);
+        }
+
+        auto const x = e->v->inner.x;
+        edge_ptr res;
+        if (vals[x] != -1)
+        {
+            res = restr_rec(restr_assigned_child(x, vals[x] != 0, *e->v), vals, max_lvl, reg, memo);
+        }
+        else
+        {
+            res = branch(x, restr_rec(e->v->inner.hi, vals, max_lvl, reg, memo),
+                         restr_rec(e->v->inner.lo, vals, max_lvl, reg, memo));
+        }
+
+        memo.emplace(e->v, res);
+        return e->w == reg ? res : apply(e->w, res);
+    }
+
+    [[nodiscard]] auto all_shannon_vars() const noexcept -> bool
+    {
+        return std::ranges::all_of(vlist, [](auto const& v) -> bool { return v.t == expansion::S; });
+    }
+
+    auto quantify_cofactors(edge_ptr const& e, EWeight const& reg) -> std::pair<edge_ptr, edge_ptr>
+    {
+        auto const x = e->v->inner.x;
+        auto const apply_if = [&](edge_ptr child) -> edge_ptr {
+            return e->w == reg ? std::move(child) : apply(e->w, child);
+        };
+        switch (vlist[x].t)
+        {
+            case expansion::S: return {apply_if(e->v->inner.hi), apply_if(e->v->inner.lo)};
+            case expansion::pD: return {apply_if(plus(e->v->inner.hi, e->v->inner.lo)), apply_if(e->v->inner.lo)};
+            case expansion::nD: return {apply_if(e->v->inner.lo), apply_if(plus(e->v->inner.hi, e->v->inner.lo))};
+            default: assert(false); std::unreachable();
+        }
+    }
+
+    template <bool IsExist>
+    auto quantify_shannon_rec(edge_ptr const& e, bool const neg, std::vector<bool> const& in_set,
+                              var_index const max_lvl, boost::unordered_flat_map<std::uintptr_t, edge_ptr>& memo)
+        -> edge_ptr
+    {
+        if (e->is_const() || var2lvl[e->v->inner.x] > max_lvl)
+        {
+            return neg ? complement(e) : e;
+        }
+
+        bool const eff_neg = (e->w != neg);
+        auto const key = std::bit_cast<std::uintptr_t>(e->v.get()) | static_cast<std::uintptr_t>(eff_neg);
+        if (auto const it = memo.find(key); it != memo.end())
+        {
+            return it->second;
+        }
+
+        auto const x = e->v->inner.x;
+        edge_ptr res;
+        if (in_set[x])
+        {
+            auto r_hi = quantify_shannon_rec<IsExist>(e->v->inner.hi, eff_neg, in_set, max_lvl, memo);
+            if constexpr (IsExist)
+            {
+                res = (r_hi == consts[1])
+                          ? std::move(r_hi)
+                          : disj(r_hi, quantify_shannon_rec<IsExist>(e->v->inner.lo, eff_neg, in_set, max_lvl, memo));
+            }
+            else
+            {
+                res = (r_hi == consts[0])
+                          ? std::move(r_hi)
+                          : conj(r_hi, quantify_shannon_rec<IsExist>(e->v->inner.lo, eff_neg, in_set, max_lvl, memo));
+            }
+        }
+        else
+        {
+            auto r_hi = quantify_shannon_rec<IsExist>(e->v->inner.hi, eff_neg, in_set, max_lvl, memo);
+            auto r_lo = quantify_shannon_rec<IsExist>(e->v->inner.lo, eff_neg, in_set, max_lvl, memo);
+            res = branch(x, std::move(r_hi), std::move(r_lo));
+        }
+
+        memo.emplace(key, res);
+        return res;
+    }
+
+    template <bool IsExist>
+    auto quantify_general_rec(edge_ptr const& e, std::vector<bool> const& in_set, var_index const max_lvl,
+                              EWeight const& reg, boost::unordered_flat_map<edge_ptr, edge_ptr>& memo) -> edge_ptr
+    {
+        if (e->is_const() || var2lvl[e->v->inner.x] > max_lvl)
+        {
+            return e;
+        }
+        if (auto const it = memo.find(e); it != memo.end())
+        {
+            return it->second;
+        }
+
+        auto const x = e->v->inner.x;
+        auto [f1, f0] = quantify_cofactors(e, reg);
+        edge_ptr res;
+        if (in_set[x])
+        {
+            auto r1 = quantify_general_rec<IsExist>(f1, in_set, max_lvl, reg, memo);
+            if constexpr (IsExist)
+            {
+                res = (r1 == consts[1]) ? std::move(r1)
+                                        : disj(r1, quantify_general_rec<IsExist>(f0, in_set, max_lvl, reg, memo));
+            }
+            else
+            {
+                res = (r1 == consts[0]) ? std::move(r1)
+                                        : conj(r1, quantify_general_rec<IsExist>(f0, in_set, max_lvl, reg, memo));
+            }
+        }
+        else
+        {
+            auto r1 = quantify_general_rec<IsExist>(f1, in_set, max_lvl, reg, memo);
+            auto r0 = quantify_general_rec<IsExist>(f0, in_set, max_lvl, reg, memo);
+            res = (vlist[x].t == expansion::S) ? branch(x, std::move(r1), std::move(r0))
+                                               : ite(vars[x], std::move(r1), std::move(r0));
+        }
+
+        memo.emplace(e, res);
+        return res;
+    }
+
     template <bool IsExist>
     auto quantify(edge_ptr const& f, std::vector<var_index> const& xs) -> edge_ptr
     {
@@ -1032,136 +1122,20 @@ class manager
             max_lvl = std::max(max_lvl, var2lvl[x]);
         }
 
-        bool all_shannon = true;
-        for (auto const& v : vlist)
-        {
-            if (v.t != expansion::S)
-            {
-                all_shannon = false;
-                break;
-            }
-        }
-
         if constexpr (std::is_same_v<EWeight, bool>)
         {
-            if (all_shannon)
+            if (all_shannon_vars())
             {
                 // Bit 0 of node* is always 0 (alignof(node) >= 8), so pack (node*, eff_neg) into 8 bytes.
                 // Every visited node* is a descendant of the live root f and cannot be collected during this call.
                 boost::unordered_flat_map<std::uintptr_t, edge_ptr> memo;
-                auto rec = [&](auto const& self, edge_ptr const& e, bool const neg) -> edge_ptr {
-                    if (e->is_const() || var2lvl[e->v->inner.x] > max_lvl)
-                    {
-                        return neg ? complement(e) : e;
-                    }
-
-                    bool const eff_neg = (e->w != neg);
-                    auto const key =
-                        reinterpret_cast<std::uintptr_t>(e->v.get()) | static_cast<std::uintptr_t>(eff_neg);
-                    if (auto const it = memo.find(key); it != memo.end())
-                    {
-                        return it->second;
-                    }
-
-                    auto const x = e->v->inner.x;
-                    edge_ptr res;
-                    if (in_set[x])
-                    {
-                        auto r_hi = self(self, e->v->inner.hi, eff_neg);
-                        if constexpr (IsExist)
-                        {
-                            res =
-                                (r_hi == consts[1]) ? std::move(r_hi) : disj(r_hi, self(self, e->v->inner.lo, eff_neg));
-                        }
-                        else
-                        {
-                            res =
-                                (r_hi == consts[0]) ? std::move(r_hi) : conj(r_hi, self(self, e->v->inner.lo, eff_neg));
-                        }
-                    }
-                    else
-                    {
-                        auto r_hi = self(self, e->v->inner.hi, eff_neg);
-                        auto r_lo = self(self, e->v->inner.lo, eff_neg);
-                        res = branch(x, std::move(r_hi), std::move(r_lo));
-                    }
-
-                    memo.emplace(key, res);
-                    return res;
-                };
-
-                return rec(rec, f, false);
+                return quantify_shannon_rec<IsExist>(f, false, in_set, max_lvl, memo);
             }
         }
 
         // General path for Davio decompositions or non-boolean edge weights.
         boost::unordered_flat_map<edge_ptr, edge_ptr> memo;
-        auto const reg = regw();
-        auto rec = [&](auto const& self, edge_ptr const& e) -> edge_ptr {
-            if (e->is_const() || var2lvl[e->v->inner.x] > max_lvl)
-            {
-                return e;
-            }
-
-            if (auto const it = memo.find(e); it != memo.end())
-            {
-                return it->second;
-            }
-
-            auto const x = e->v->inner.x;
-            edge_ptr f1, f0;
-            switch (vlist[x].t)
-            {
-                case expansion::S:
-                {
-                    f1 = e->w == reg ? e->v->inner.hi : apply(e->w, e->v->inner.hi);
-                    f0 = e->w == reg ? e->v->inner.lo : apply(e->w, e->v->inner.lo);
-                    break;
-                }
-                case expansion::pD:
-                {
-                    auto sum = plus(e->v->inner.hi, e->v->inner.lo);
-                    f1 = e->w == reg ? std::move(sum) : apply(e->w, sum);
-                    f0 = e->w == reg ? e->v->inner.lo : apply(e->w, e->v->inner.lo);
-                    break;
-                }
-                case expansion::nD:
-                {
-                    auto sum = plus(e->v->inner.hi, e->v->inner.lo);
-                    f1 = e->w == reg ? e->v->inner.lo : apply(e->w, e->v->inner.lo);
-                    f0 = e->w == reg ? std::move(sum) : apply(e->w, sum);
-                    break;
-                }
-                default: assert(false); std::unreachable();
-            }
-
-            edge_ptr res;
-            if (in_set[x])
-            {
-                auto r1 = self(self, f1);
-                if constexpr (IsExist)
-                {
-                    res = (r1 == consts[1]) ? std::move(r1) : disj(r1, self(self, f0));
-                }
-                else
-                {
-                    res = (r1 == consts[0]) ? std::move(r1) : conj(r1, self(self, f0));
-                }
-            }
-            else if (vlist[x].t == expansion::S)
-            {
-                res = branch(x, self(self, f1), self(self, f0));
-            }
-            else
-            {
-                res = ite(vars[x], self(self, f1), self(self, f0));
-            }
-
-            memo.emplace(e, res);
-            return res;
-        };
-
-        return rec(rec, f);
+        return quantify_general_rec<IsExist>(f, in_set, max_lvl, regw(), memo);
     }
 
     struct dtl_sift_result

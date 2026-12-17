@@ -4,6 +4,7 @@
 #include "freddy/detail/operation.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cassert>
 #include <cstddef>
@@ -23,11 +24,11 @@ namespace freddy::detail
 class op_cache final
 {
   public:
-    static constexpr std::size_t inline_capacity = 56uz;
-    static constexpr std::size_t inline_align = 8uz;
-    static constexpr std::size_t min_slots = 131'072uz;         // 8 MiB
-    static constexpr std::size_t hard_max_slots = 4'194'304uz;  // 256 MiB
-    static constexpr std::uint64_t pod_flag = 1ull << 31u;
+    static constexpr std::size_t INLINE_CAPACITY = 56uz;
+    static constexpr std::size_t INLINE_ALIGN = 8uz;
+    static constexpr std::size_t MIN_SLOTS = 131'072uz;         // 8 MiB
+    static constexpr std::size_t HARD_MAX_SLOTS = 4'194'304uz;  // 256 MiB
+    static constexpr std::uint64_t POD_FLAG = 1ull << 31u;
 
     struct pod_entry
     {
@@ -38,7 +39,7 @@ class op_cache final
         op_kind kind;
     };
 
-    static_assert(sizeof(pod_entry) <= inline_capacity && alignof(pod_entry) <= inline_align);
+    static_assert(sizeof(pod_entry) <= INLINE_CAPACITY && alignof(pod_entry) <= INLINE_ALIGN);
     static_assert(std::is_trivially_copyable_v<pod_entry> && std::is_trivially_destructible_v<pod_entry>);
 
     struct alignas(64) slot
@@ -46,25 +47,37 @@ class op_cache final
         // High 32 bits: generation (0 = empty). Bit 31: 1 = POD pod_entry, 0 = polymorphic operation.
         // Low 31 bits: upper 31 bits of operation hash.
         std::uint64_t tag{0};
-        alignas(inline_align) std::byte storage[inline_capacity];
-
-        [[nodiscard]] auto as_op() const noexcept -> operation const*
-        {
-            return std::launder(reinterpret_cast<operation const*>(storage));
-        }
-
-        [[nodiscard]] auto as_op_mut() noexcept -> operation*
-        {
-            return std::launder(reinterpret_cast<operation*>(storage));
-        }
-
-        [[nodiscard]] auto as_pod() const noexcept -> pod_entry const*
-        {
-            return std::launder(reinterpret_cast<pod_entry const*>(storage));
-        }
+        alignas(INLINE_ALIGN) std::array<std::byte, INLINE_CAPACITY> storage{};
     };
 
     static_assert(sizeof(slot) == 64, "op_cache::slot must fit in a single 64-byte cache line");
+
+#ifdef BOOST_UNORDERED_ENABLE_STATS
+    struct sequence_stats
+    {
+        double average{0.0};
+    };
+
+    struct insertion_stats
+    {
+        std::size_t count{0};
+        sequence_stats probe_length;
+    };
+
+    struct lookup_stats
+    {
+        std::size_t count{0};
+        sequence_stats probe_length;
+        sequence_stats num_comparisons;
+    };
+
+    struct stats_type
+    {
+        insertion_stats insertion;
+        lookup_stats successful_lookup;
+        lookup_stats unsuccessful_lookup;
+    };
+#endif
 
     op_cache() noexcept = default;
 
@@ -72,19 +85,19 @@ class op_cache final
     auto operator=(op_cache const&) -> op_cache& = delete;
 
     op_cache(op_cache&& other) noexcept :
-            slots_{std::move(other.slots_)},
-            mask_{other.mask_},
-            max_slots_{other.max_slots_},
-            gen_{other.gen_},
-            entries_{other.entries_},
-            overwrites_{other.overwrites_},
-            has_nontrivial_{other.has_nontrivial_},
-            overflow_{std::move(other.overflow_)}
+            slots{std::move(other.slots)},
+            mask{other.mask},
+            max_slots{other.max_slots},
+            gen{other.gen},
+            entries{other.entries},
+            overwrites{other.overwrites},
+            has_nontrivial{other.has_nontrivial},
+            overflow{std::move(other.overflow)}
     {
-        other.mask_ = 0;
-        other.entries_ = 0;
-        other.overwrites_ = 0;
-        other.has_nontrivial_ = false;
+        other.mask = 0;
+        other.entries = 0;
+        other.overwrites = 0;
+        other.has_nontrivial = false;
     }
 
     auto operator=(op_cache&& other) noexcept -> op_cache&
@@ -92,18 +105,18 @@ class op_cache final
         if (this != &other)
         {
             destroy_nontrivial();
-            slots_ = std::move(other.slots_);
-            mask_ = other.mask_;
-            max_slots_ = other.max_slots_;
-            gen_ = other.gen_;
-            entries_ = other.entries_;
-            overwrites_ = other.overwrites_;
-            has_nontrivial_ = other.has_nontrivial_;
-            overflow_ = std::move(other.overflow_);
-            other.mask_ = 0;
-            other.entries_ = 0;
-            other.overwrites_ = 0;
-            other.has_nontrivial_ = false;
+            slots = std::move(other.slots);
+            mask = other.mask;
+            max_slots = other.max_slots;
+            gen = other.gen;
+            entries = other.entries;
+            overwrites = other.overwrites;
+            has_nontrivial = other.has_nontrivial;
+            overflow = std::move(other.overflow);
+            other.mask = 0;
+            other.entries = 0;
+            other.overwrites = 0;
+            other.has_nontrivial = false;
         }
         return *this;
     }
@@ -116,25 +129,25 @@ class op_cache final
     auto init(std::size_t const size_hint, std::size_t const max_bytes) -> void
     {
         destroy_nontrivial();
-        auto const init_n = std::bit_ceil(std::max(size_hint, min_slots));
-        auto const budget_n = max_bytes >= sizeof(slot) ? (max_bytes / sizeof(slot)) : min_slots;
-        auto const clamped_budget = std::clamp(budget_n, init_n, hard_max_slots);
+        auto const init_n = std::bit_ceil(std::max(size_hint, MIN_SLOTS));
+        auto const budget_n = max_bytes >= sizeof(slot) ? (max_bytes / sizeof(slot)) : MIN_SLOTS;
+        auto const clamped_budget = std::clamp(budget_n, init_n, HARD_MAX_SLOTS);
         // Floor to power of two so we never exceed budget_n (unless init_n > budget_n).
-        max_slots_ = std::max(init_n, std::bit_floor(clamped_budget));
+        max_slots = std::max(init_n, std::bit_floor(clamped_budget));
 
-        slots_.assign(init_n, slot{});
-        mask_ = init_n - 1;
-        gen_ = 1;
-        entries_ = 0;
-        overwrites_ = 0;
-        overflow_.clear();
+        slots.assign(init_n, slot{});
+        mask = init_n - 1;
+        gen = 1;
+        entries = 0;
+        overwrites = 0;
+        overflow.clear();
     }
 
     auto reserve(std::size_t const size_hint) -> void
     {
-        if (slots_.empty())
+        if (slots.empty())
         {
-            init(size_hint, hard_max_slots * sizeof(slot));
+            init(size_hint, HARD_MAX_SLOTS * sizeof(slot));
         }
     }
 
@@ -142,23 +155,32 @@ class op_cache final
         requires std::is_base_of_v<operation, std::decay_t<Operation>>
     [[nodiscard]] auto find(Operation const& op) const noexcept -> Operation const*
     {
-        if constexpr (sizeof(Operation) <= inline_capacity && alignof(Operation) <= inline_align)
+        if constexpr (sizeof(Operation) <= INLINE_CAPACITY && alignof(Operation) <= INLINE_ALIGN)
         {
-            if (slots_.empty())
+            if (slots.empty())
             {
+                record_miss(false);
                 return nullptr;
             }
             auto const h = op();
-            auto const expected = make_tag(gen_, h);
-            auto const& s = slots_[h & mask_];
-            if (s.tag == expected && *s.as_op() == op)
+            auto const expected = make_tag(gen, h);
+            auto const& s = slots[h & mask];
+            if (s.tag == expected)
             {
-                return static_cast<Operation const*>(s.as_op());
+                if (*as_op(s) == op)
+                {
+                    record_hit();
+                    return static_cast<Operation const*>(as_op(s));
+                }
+                record_miss(true);
+                return nullptr;
             }
+            record_miss(false);
             return nullptr;
         }
         else
         {
+            record_miss(false);
             return nullptr;
         }
     }
@@ -167,175 +189,243 @@ class op_cache final
         requires std::is_base_of_v<operation, std::decay_t<Operation>>
     auto insert(Operation&& op) -> Operation const*
     {
-        using Decayed = std::decay_t<Operation>;
-        if constexpr (sizeof(Decayed) <= inline_capacity && alignof(Decayed) <= inline_align)
+        using decayed = std::decay_t<Operation>;
+        if constexpr (sizeof(decayed) <= INLINE_CAPACITY && alignof(decayed) <= INLINE_ALIGN)
         {
-            if (slots_.empty())
-            {
-                init(min_slots, hard_max_slots * sizeof(slot));
-            }
-
-            if (overwrites_ > slots_.size() && slots_.size() < max_slots_)
-            {
-                grow();
-            }
-
+            ensure_ready();
             auto const h = op();
-            auto const expected = make_tag(gen_, h);
-            auto& s = slots_[h & mask_];
-            bool const was_live = (s.tag >> 32) == gen_;
-            if (was_live)
+            auto& s = prepare_slot(h);
+            if constexpr (!std::is_trivially_destructible_v<decayed>)
             {
-                if (has_nontrivial_ && (s.tag & pod_flag) == 0)
-                {
-                    s.as_op_mut()->~operation();
-                }
-                ++overwrites_;
+                has_nontrivial = true;
             }
-            else
-            {
-                ++entries_;
-            }
-
-            if constexpr (!std::is_trivially_destructible_v<Decayed>)
-            {
-                has_nontrivial_ = true;
-            }
-
-            auto* placed = ::new (static_cast<void*>(s.storage)) Decayed(std::forward<Operation>(op));
-            s.tag = expected;
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+            auto* const dst = reinterpret_cast<decayed*>(s.storage.data());
+            auto* const placed = std::construct_at(dst, std::forward<Operation>(op));
+            s.tag = make_tag(gen, h);
+            record_insert();
             return placed;
         }
         else
         {
-            overflow_.push_back(std::make_unique<Decayed>(std::forward<Operation>(op)));
-            return static_cast<Decayed const*>(overflow_.back().get());
+            overflow.push_back(std::make_unique<decayed>(std::forward<Operation>(op)));
+            record_insert();
+            return static_cast<decayed const*>(overflow.back().get());
         }
     }
 
     [[nodiscard]] auto find_bin(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b) const noexcept
         -> void*
     {
-        if (slots_.empty())
+        if (slots.empty())
         {
+            record_miss(false);
             return nullptr;
         }
         auto const h = bin_hash(kind, a, b);
-        auto const expected = make_pod_tag(gen_, h);
-        auto const& s = slots_[h & mask_];
+        auto const expected = make_pod_tag(gen, h);
+        auto const& s = slots[h & mask];
         if (s.tag == expected)
         {
-            auto const* const e = s.as_pod();
+            auto const* const e = as_pod(s);
             if (e->kind == kind && e->a == a && e->b == b)
             {
+                record_hit();
                 return e->res;
             }
+            record_miss(true);
+            return nullptr;
         }
+        record_miss(false);
         return nullptr;
     }
 
     auto insert_bin(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b, void* const res) -> void
     {
-        insert_pod(bin_hash(kind, a, b), pod_entry{a, b, 0, res, kind});
+        insert_pod(bin_hash(kind, a, b), pod_entry{.a = a, .b = b, .c = 0, .res = res, .kind = kind});
     }
 
     [[nodiscard]] auto find_tern(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b,
                                  std::uintptr_t const c) const noexcept -> void*
     {
-        if (slots_.empty())
+        if (slots.empty())
         {
+            record_miss(false);
             return nullptr;
         }
         auto const h = tern_hash(kind, a, b, c);
-        auto const expected = make_pod_tag(gen_, h);
-        auto const& s = slots_[h & mask_];
+        auto const expected = make_pod_tag(gen, h);
+        auto const& s = slots[h & mask];
         if (s.tag == expected)
         {
-            auto const* const e = s.as_pod();
+            auto const* const e = as_pod(s);
             if (e->kind == kind && e->a == a && e->b == b && e->c == c)
             {
+                record_hit();
                 return e->res;
             }
+            record_miss(true);
+            return nullptr;
         }
+        record_miss(false);
         return nullptr;
     }
 
     auto insert_tern(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b, std::uintptr_t const c,
                      void* const res) -> void
     {
-        insert_pod(tern_hash(kind, a, b, c), pod_entry{a, b, c, res, kind});
+        insert_pod(tern_hash(kind, a, b, c), pod_entry{.a = a, .b = b, .c = c, .res = res, .kind = kind});
     }
 
     auto clear() noexcept -> void
     {
-        if (has_nontrivial_)
+        if (has_nontrivial)
         {
             destroy_nontrivial();
         }
-        overflow_.clear();
-        entries_ = 0;
-        overwrites_ = 0;
-        if (slots_.empty())
+        overflow.clear();
+        entries = 0;
+        overwrites = 0;
+        if (slots.empty())
         {
             return;
         }
-        ++gen_;
-        if (gen_ == 0)
+        ++gen;
+        if (gen == 0)
         {
-            for (auto& s : slots_)
+            for (auto& s : slots)
             {
                 s.tag = 0;
             }
-            gen_ = 1;
+            gen = 1;
         }
     }
 
     [[nodiscard]] auto size() const noexcept -> std::size_t
     {
-        return entries_;
+        return entries;
     }
     [[nodiscard]] auto max_load() const noexcept -> std::size_t
     {
-        return slots_.size();
+        return slots.size();
     }
     [[nodiscard]] auto bucket_count() const noexcept -> std::size_t
     {
-        return slots_.size();
+        return slots.size();
     }
     [[nodiscard]] auto memory_bytes() const noexcept -> std::size_t
     {
-        return slots_.capacity() * sizeof(slot);
+        return slots.capacity() * sizeof(slot);
     }
 
-  private:
-    auto insert_pod(std::size_t const h, pod_entry const& entry) -> void
+#ifdef BOOST_UNORDERED_ENABLE_STATS
+    [[nodiscard]] auto get_stats() const noexcept -> stats_type
     {
-        if (slots_.empty())
+        stats_type out;
+        out.insertion.count = stat_inserts;
+        out.insertion.probe_length.average = stat_inserts != 0 ? 1.0 : 0.0;
+        out.successful_lookup.count = stat_hits;
+        out.successful_lookup.probe_length.average = stat_hits != 0 ? 1.0 : 0.0;
+        out.successful_lookup.num_comparisons.average = stat_hits != 0 ? 1.0 : 0.0;
+        out.unsuccessful_lookup.count = stat_misses;
+        out.unsuccessful_lookup.probe_length.average = stat_misses != 0 ? 1.0 : 0.0;
+        out.unsuccessful_lookup.num_comparisons.average =
+            stat_misses != 0 ? (static_cast<double>(stat_miss_comps) / static_cast<double>(stat_misses)) : 0.0;
+        return out;
+    }
+#endif
+
+  private:
+    static auto as_op(slot const& s) noexcept -> operation const*
+    {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+        return std::launder(reinterpret_cast<operation const*>(s.storage.data()));
+    }
+
+    static auto as_op_mut(slot& s) noexcept -> operation*
+    {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+        return std::launder(reinterpret_cast<operation*>(s.storage.data()));
+    }
+
+    static auto as_pod(slot const& s) noexcept -> pod_entry const*
+    {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+        return std::launder(reinterpret_cast<pod_entry const*>(s.storage.data()));
+    }
+
+    static auto as_pod_mut(slot& s) noexcept -> pod_entry*
+    {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+        return reinterpret_cast<pod_entry*>(s.storage.data());
+    }
+
+    auto ensure_ready() -> void
+    {
+        if (slots.empty())
         {
-            init(min_slots, hard_max_slots * sizeof(slot));
+            init(MIN_SLOTS, HARD_MAX_SLOTS * sizeof(slot));
         }
-        if (overwrites_ > slots_.size() && slots_.size() < max_slots_)
+        if (overwrites > slots.size() && slots.size() < max_slots)
         {
             grow();
         }
-        auto const expected = make_pod_tag(gen_, h);
-        auto& s = slots_[h & mask_];
-        bool const was_live = (s.tag >> 32) == gen_;
+    }
+
+    auto prepare_slot(std::size_t const h) noexcept -> slot&
+    {
+        auto& s = slots[h & mask];
+        bool const was_live = (s.tag >> 32u) == gen;
         if (was_live)
         {
-            if (has_nontrivial_ && (s.tag & pod_flag) == 0)
+            if (has_nontrivial && (s.tag & POD_FLAG) == 0)
             {
-                s.as_op_mut()->~operation();
+                as_op_mut(s)->~operation();
             }
-            ++overwrites_;
+            ++overwrites;
         }
         else
         {
-            ++entries_;
+            ++entries;
         }
-        ::new (static_cast<void*>(s.storage)) pod_entry{entry};
-        s.tag = expected;
+        return s;
     }
+
+    auto insert_pod(std::size_t const h, pod_entry const& entry) -> void
+    {
+        ensure_ready();
+        auto& s = prepare_slot(h);
+        std::construct_at(as_pod_mut(s), entry);
+        s.tag = make_pod_tag(gen, h);
+        record_insert();
+    }
+
+    // NOLINTBEGIN(readability-convert-member-functions-to-static)
+    auto record_hit() const noexcept -> void
+    {
+#ifdef BOOST_UNORDERED_ENABLE_STATS
+        ++stat_hits;
+#endif
+    }
+
+    auto record_miss([[maybe_unused]] bool const compared) const noexcept -> void
+    {
+#ifdef BOOST_UNORDERED_ENABLE_STATS
+        ++stat_misses;
+        if (compared)
+        {
+            ++stat_miss_comps;
+        }
+#endif
+    }
+
+    auto record_insert() const noexcept -> void
+    {
+#ifdef BOOST_UNORDERED_ENABLE_STATS
+        ++stat_inserts;
+#endif
+    }
+    // NOLINTEND(readability-convert-member-functions-to-static)
 
     static constexpr auto bin_hash(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b) noexcept
         -> std::size_t
@@ -349,60 +439,66 @@ class op_cache final
         return mix_hash(static_cast<std::size_t>(kind) * 2654435761uz + a * P1 + b * P2 + c * P3);
     }
 
-    static constexpr auto make_tag(std::uint32_t const gen, std::size_t const h) noexcept -> std::uint64_t
+    static constexpr auto make_tag(std::uint32_t const cur_gen, std::size_t const h) noexcept -> std::uint64_t
     {
-        return (static_cast<std::uint64_t>(gen) << 32) | static_cast<std::uint32_t>(h >> 33);
+        return (static_cast<std::uint64_t>(cur_gen) << 32u) | static_cast<std::uint32_t>(h >> 33u);
     }
 
-    static constexpr auto make_pod_tag(std::uint32_t const gen, std::size_t const h) noexcept -> std::uint64_t
+    static constexpr auto make_pod_tag(std::uint32_t const cur_gen, std::size_t const h) noexcept -> std::uint64_t
     {
-        return (static_cast<std::uint64_t>(gen) << 32) | pod_flag | static_cast<std::uint32_t>(h >> 33);
+        return (static_cast<std::uint64_t>(cur_gen) << 32u) | POD_FLAG | static_cast<std::uint32_t>(h >> 33u);
     }
 
     auto destroy_nontrivial() noexcept -> void
     {
-        if (!has_nontrivial_)
+        if (!has_nontrivial)
         {
             return;
         }
-        for (auto& s : slots_)
+        for (auto& s : slots)
         {
-            if ((s.tag >> 32) == gen_ && (s.tag & pod_flag) == 0)
+            if ((s.tag >> 32u) == gen && (s.tag & POD_FLAG) == 0)
             {
-                s.as_op_mut()->~operation();
+                as_op_mut(s)->~operation();
                 s.tag = 0;
             }
         }
-        has_nontrivial_ = false;
+        has_nontrivial = false;
     }
 
     auto grow() -> void
     {
         destroy_nontrivial();
-        auto const new_size = slots_.size() * 2;
-        slots_.resize(new_size);  // new slots default-initialized with tag = 0
-        mask_ = new_size - 1;
-        entries_ = 0;
-        overwrites_ = 0;
-        ++gen_;
-        if (gen_ == 0)
+        auto const new_size = slots.size() * 2;
+        slots.resize(new_size);  // new slots default-initialized with tag = 0
+        mask = new_size - 1;
+        entries = 0;
+        overwrites = 0;
+        ++gen;
+        if (gen == 0)
         {
-            for (auto& s : slots_)
+            for (auto& s : slots)
             {
                 s.tag = 0;
             }
-            gen_ = 1;
+            gen = 1;
         }
     }
 
-    std::vector<slot> slots_;
-    std::size_t mask_{0};
-    std::size_t max_slots_{min_slots};
-    std::uint32_t gen_{1};
-    std::size_t entries_{0};
-    std::size_t overwrites_{0};
-    bool has_nontrivial_{false};
-    std::vector<std::unique_ptr<operation>> overflow_;
+    std::vector<slot> slots;
+    std::size_t mask{0};
+    std::size_t max_slots{MIN_SLOTS};
+    std::uint32_t gen{1};
+    std::size_t entries{0};
+    std::size_t overwrites{0};
+    bool has_nontrivial{false};
+    std::vector<std::unique_ptr<operation>> overflow;
+#ifdef BOOST_UNORDERED_ENABLE_STATS
+    mutable std::size_t stat_inserts{0};
+    mutable std::size_t stat_hits{0};
+    mutable std::size_t stat_misses{0};
+    mutable std::size_t stat_miss_comps{0};
+#endif
 };
 
 }  // namespace freddy::detail

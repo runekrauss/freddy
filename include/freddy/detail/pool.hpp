@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <iterator>
 #include <new>
+#include <utility>
 #include <vector>
 
 namespace freddy::detail
@@ -14,83 +16,83 @@ template <std::size_t SlotSize, std::size_t SlotAlign, std::size_t SlabBytes = 2
 class slab_pool final
 {
   public:
-    static constexpr std::size_t align = std::max(SlotAlign, alignof(void*));
-    static constexpr std::size_t stride = ((std::max(SlotSize, sizeof(void*)) + align - 1) / align) * align;
-    static constexpr std::size_t slab_align = std::max<std::size_t>(align, 64uz);
-    static constexpr std::size_t slots_per_slab = std::max<std::size_t>(1uz, SlabBytes / stride);
-    static constexpr std::size_t slab_size = slots_per_slab * stride;
+    static constexpr std::size_t ALIGN = std::max(SlotAlign, alignof(void*));
+    static constexpr std::size_t STRIDE = ((std::max(SlotSize, sizeof(void*)) + ALIGN - 1) / ALIGN) * ALIGN;
+    static constexpr std::size_t SLAB_ALIGN = std::max<std::size_t>(ALIGN, 64uz);
+    static constexpr std::size_t SLOTS_PER_SLAB = std::max<std::size_t>(1uz, SlabBytes / STRIDE);
+    static constexpr std::size_t SLAB_SIZE = SLOTS_PER_SLAB * STRIDE;
 
     slab_pool() noexcept = default;
     slab_pool(slab_pool const&) = delete;
     auto operator=(slab_pool const&) -> slab_pool& = delete;
+    slab_pool(slab_pool&&) = delete;
+    auto operator=(slab_pool&&) -> slab_pool& = delete;
 
     ~slab_pool() noexcept
     {
         // Only release slabs if no objects are still alive (protects against static destruction order
         // when a caller deliberately leaks a manager at process exit).
-        if (live_ == 0)
+        if (live == 0)
         {
-            for (auto* slab : slabs_)
+            for (auto* const slab : slabs)
             {
-                ::operator delete(slab, std::align_val_t{slab_align});
+                ::operator delete(slab, std::align_val_t{SLAB_ALIGN});
             }
         }
     }
 
     [[nodiscard]] auto allocate() -> void*
     {
-        if (free_head_ != nullptr)
+        if (free_head != nullptr)
         {
-            void* p = free_head_;
-            free_head_ = *static_cast<void**>(p);
-            ++live_;
-            return p;
+            void* const ptr = free_head;
+            free_head = *static_cast<void**>(ptr);
+            ++live;
+            return ptr;
         }
-        if (cur_ == end_)
+        if (cur == end)
         {
             grow();
         }
-        void* p = cur_;
-        cur_ += stride;
-        ++live_;
-        return p;
+        ++live;
+        return std::exchange(cur, std::next(cur, static_cast<std::ptrdiff_t>(STRIDE)));
     }
 
-    auto deallocate(void* p) noexcept -> void
+    auto deallocate(void* const ptr) noexcept -> void
     {
-        if (p == nullptr)
+        if (ptr == nullptr)
         {
             return;
         }
-        *static_cast<void**>(p) = free_head_;
-        free_head_ = p;
-        --live_;
+        *static_cast<void**>(ptr) = free_head;
+        free_head = ptr;
+        --live;
     }
 
     [[nodiscard]] auto live_count() const noexcept -> std::size_t
     {
-        return live_;
+        return live;
     }
 
     [[nodiscard]] auto allocated_bytes() const noexcept -> std::size_t
     {
-        return slabs_.size() * slab_size;
+        return slabs.size() * SLAB_SIZE;
     }
 
   private:
     auto grow() -> void
     {
-        auto* raw = static_cast<std::byte*>(::operator new(slab_size, std::align_val_t{slab_align}));
-        slabs_.push_back(raw);
-        cur_ = raw;
-        end_ = raw + slab_size;
+        auto* const raw = static_cast<std::byte*>(::operator new(SLAB_SIZE, std::align_val_t{SLAB_ALIGN}));
+        slabs.push_back(raw);
+        cur = raw;
+        end = std::next(raw, static_cast<std::ptrdiff_t>(SLAB_SIZE));
     }
 
-    void* free_head_{nullptr};
-    std::byte* cur_{nullptr};
-    std::byte* end_{nullptr};
-    std::size_t live_{0};
-    std::vector<std::byte*> slabs_;
+    void* free_head{nullptr};
+    std::byte* cur{nullptr};
+    std::byte* end{nullptr};
+    std::size_t live{0};
+    std::vector<std::byte*> slabs;
 };
 
 }  // namespace freddy::detail

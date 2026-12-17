@@ -155,14 +155,19 @@ class node final
         return ::operator new(sz);
     }
 
-    static auto operator delete(void* const p, std::size_t const sz) noexcept -> void
+    static auto operator delete(void* const ptr) noexcept -> void
+    {
+        node_pool().deallocate(ptr);
+    }
+
+    static auto operator delete(void* const ptr, std::size_t const sz) noexcept -> void
     {
         if (sz == sizeof(node))
         {
-            node_pool().deallocate(p);
+            node_pool().deallocate(ptr);
             return;
         }
-        ::operator delete(p);
+        ::operator delete(ptr);
     }
 
   private:
