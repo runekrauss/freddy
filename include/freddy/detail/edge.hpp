@@ -6,6 +6,7 @@
 
 #include "freddy/detail/common.hpp"  // is_nothrow_comparable
 #include "freddy/detail/node.hpp"    // ref_count
+#include "freddy/detail/pool.hpp"    // slab_pool
 
 #include <boost/smart_ptr/intrusive_ptr.hpp>  // intrusive_ptr_release
 
@@ -63,7 +64,7 @@ class edge final
 
     auto operator()() const noexcept(std::is_nothrow_invocable_v<std::hash<EWeight> const&, EWeight const&>)
     {  // considering large primes typically results in few hash ranges with an accumulation of similarities
-        return std::hash<EWeight>{}(w)*P1 + std::hash<node_ptr>{}(v)*P2;
+        return mix_hash(std::hash<EWeight>{}(w)*P1 + std::hash<node_ptr>{}(v)*P2);
     }
 
     friend auto operator==(edge const& lhs, edge const& rhs) noexcept(is_nothrow_comparable<EWeight, EWeight>)
@@ -91,7 +92,36 @@ class edge final
         return v;
     }
 
+    static auto operator new(std::size_t const sz) -> void*
+    {
+        if (sz == sizeof(edge))
+        {
+            return edge_pool().allocate();
+        }
+        return ::operator new(sz);
+    }
+
+    static auto operator delete(void* const ptr) noexcept -> void
+    {
+        edge_pool().deallocate(ptr);
+    }
+
+    static auto operator delete(void* const ptr, std::size_t const sz) noexcept -> void
+    {
+        if (sz == sizeof(edge))
+        {
+            edge_pool().deallocate(ptr);
+            return;
+        }
+        ::operator delete(ptr);
+    }
+
   private:
+    static auto& edge_pool() noexcept
+    {
+        static slab_pool<sizeof(edge), alignof(edge)> pool;
+        return pool;
+    }
     friend manager<EWeight, NValue>;
 
     ~edge() noexcept(std::is_nothrow_destructible_v<EWeight>) = default;  // for safety reasons

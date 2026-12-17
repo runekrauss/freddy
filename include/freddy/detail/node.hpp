@@ -6,6 +6,7 @@
 
 #include "freddy/config.hpp"         // var_index
 #include "freddy/detail/common.hpp"  // hashable
+#include "freddy/detail/pool.hpp"    // slab_pool
 
 #include <boost/smart_ptr/intrusive_ptr.hpp>  // intrusive_ptr_add_ref
 
@@ -106,8 +107,8 @@ class node final
     auto operator()() const noexcept(std::is_nothrow_invocable_v<std::hash<NValue> const&, NValue const&>)
     {
         // x is not part of this function since several UTs are provided.
-        return is_const() ? std::hash<NValue>{}(outer)  // hash can force an overflow to increase entropy
-                          : std::hash<edge_ptr>{}(inner.hi) * P1 + std::hash<edge_ptr>{}(inner.lo) * P2;
+        return mix_hash(is_const() ? std::hash<NValue>{}(outer)  // hash can force an overflow to increase entropy
+                                   : std::hash<edge_ptr>{}(inner.hi) * P1 + std::hash<edge_ptr>{}(inner.lo) * P2);
     }
 
     friend auto operator==(node const& lhs, node const& rhs) noexcept(is_nothrow_comparable<NValue, NValue>)
@@ -145,7 +146,36 @@ class node final
         return outer;
     }
 
+    static auto operator new(std::size_t const sz) -> void*
+    {
+        if (sz == sizeof(node))
+        {
+            return node_pool().allocate();
+        }
+        return ::operator new(sz);
+    }
+
+    static auto operator delete(void* const ptr) noexcept -> void
+    {
+        node_pool().deallocate(ptr);
+    }
+
+    static auto operator delete(void* const ptr, std::size_t const sz) noexcept -> void
+    {
+        if (sz == sizeof(node))
+        {
+            node_pool().deallocate(ptr);
+            return;
+        }
+        ::operator delete(ptr);
+    }
+
   private:
+    static auto& node_pool() noexcept
+    {
+        static slab_pool<sizeof(node), alignof(node)> pool;
+        return pool;
+    }
     enum struct type : std::uint8_t
     {
         INODE,  // inner node

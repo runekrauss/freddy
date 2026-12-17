@@ -8,6 +8,7 @@
 #include "freddy/detail/common.hpp"               // parallel_for
 #include "freddy/detail/edge.hpp"                 // detail::edge
 #include "freddy/detail/node.hpp"                 // detail::node
+#include "freddy/detail/op_cache.hpp"             // detail::op_cache
 #include "freddy/detail/operation.hpp"            // operation
 #include "freddy/detail/operation/compose.hpp"    // detail::compose
 #include "freddy/detail/operation/has_const.hpp"  // detail::has_const
@@ -16,14 +17,17 @@
 #include "freddy/expansion.hpp"                   // to_string
 
 #include <boost/smart_ptr/intrusive_ptr.hpp>       // boost::intrusive_ptr
+#include <boost/unordered/unordered_flat_map.hpp>  // boost::unordered_flat_map
 #include <boost/unordered/unordered_flat_set.hpp>  // boost::unordered::erase_if
 
 #include <algorithm>    // std::ranges::fold_left
 #include <array>        // std::array
+#include <bit>          // std::bit_cast
 #include <cassert>      // assert
 #include <cmath>        // std::ceil
 #include <concepts>     // std::same_as
 #include <cstddef>      // std::size_t
+#include <cstdint>      // std::int8_t, std::uintptr_t
 #include <format>       // std::format
 #include <limits>       // std::numeric_limits
 #include <memory>       // std::unique_ptr
@@ -153,6 +157,13 @@ class manager
         return vlist.size();
     }
 
+    [[nodiscard]] auto var_level(var_index const x) const noexcept
+    {
+        assert(x < var2lvl.size());
+
+        return var2lvl[x];
+    }
+
     [[nodiscard]] auto const_count() const noexcept
     {
         return ntable.size();
@@ -177,20 +188,72 @@ class manager
         assert(lvl_x < var_count());
         assert(lvl_y < var_count());
 
+        gc();
         sift(lvl_x, lvl_y);  // from x to y
         sift(lvl_x < lvl_y ? lvl_y - 1 : lvl_y + 1, lvl_x);
+        gc();
     }
 
     auto reorder()
     {
-        std::pair<var_index, decltype(node_count())> min{{}, node_count()};  // (level, nodes)
-        for (auto const lvl : var2lvl)
+        if (var_count() < 2)
         {
-            min.first = lvl;                      // at which the minimum number of nodes was recorded
-            auto stop_lvl = sift_down(lvl, min);  // taking into account max_node_growth
-            stop_lvl = sift_up(stop_lvl, min);
-            sift(stop_lvl, min.first);  // move the variable to the position of the local minimum
+            return;
         }
+
+        gc();  // clean dead nodes once up front so exchange() only needs local 2-level cleanup
+
+        std::vector<var_index> order(var_count());
+        for (var_index x = 0; x < var_count(); ++x)
+        {
+            order[x] = x;
+        }
+        std::ranges::sort(order, [this](var_index const a, var_index const b) {
+            return vlist[a].ntable.size() > vlist[b].ntable.size();
+        });
+
+        auto curr_nodes = node_count();
+        auto const half = var_count() / 2;
+
+        for (auto const x : order)
+        {
+            if (vlist[x].ntable.empty())
+            {
+                continue;
+            }
+
+            auto const start_lvl = var2lvl[x];
+            std::pair<var_index, std::size_t> min{start_lvl, curr_nodes};
+            auto limit = static_cast<std::size_t>(static_cast<double>(curr_nodes) * cfg.max_node_growth);
+            var_index stop_lvl = start_lvl;
+
+            if (start_lvl < half)
+            {
+                stop_lvl = sift_up(start_lvl, curr_nodes, min, limit);
+                if (curr_nodes > limit)
+                {
+                    curr_nodes =
+                        static_cast<std::size_t>(static_cast<std::ptrdiff_t>(curr_nodes) + sift(stop_lvl, min.first));
+                    stop_lvl = min.first;
+                }
+                stop_lvl = sift_down(stop_lvl, curr_nodes, min, limit);
+            }
+            else
+            {
+                stop_lvl = sift_down(start_lvl, curr_nodes, min, limit);
+                if (curr_nodes > limit)
+                {
+                    curr_nodes =
+                        static_cast<std::size_t>(static_cast<std::ptrdiff_t>(curr_nodes) + sift(stop_lvl, min.first));
+                    stop_lvl = min.first;
+                }
+                stop_lvl = sift_up(stop_lvl, curr_nodes, min, limit);
+            }
+
+            curr_nodes = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(curr_nodes) + sift(stop_lvl, min.first));
+        }
+
+        gc();  // sweep any stray lower-level dead edges and ensure ct is clean
     }
 
     auto gc() noexcept(std::is_nothrow_destructible_v<edge> &&
@@ -245,7 +308,7 @@ class manager
         }
 
         consts.reserve(this->cfg.utable_size_hint);
-        ct.reserve(this->cfg.cache_size_hint);
+        ct.init(this->cfg.cache_size_hint, *this->cfg.heap_mem_limit / 4);
         etable.reserve(this->cfg.utable_size_hint);
         lvl2var.reserve(this->cfg.init_var_cap);
         ntable.reserve(this->cfg.utable_size_hint);
@@ -299,16 +362,37 @@ class manager
         requires std::is_base_of_v<operation, std::decay_t<Operation>>
     [[nodiscard]] auto cached(Operation const& op) const noexcept
     {
-        auto const entry = ct.find(&op);
-        return entry == ct.end() ? nullptr : static_cast<Operation const*>((*entry).get());
+        return ct.find(op);
     }
 
     template <class Operation>
         requires std::is_base_of_v<operation, std::decay_t<Operation>>
     auto cache(Operation&& op)
     {
-        return static_cast<Operation const*>(
-            (*ct.insert(std::make_unique<Operation>(std::forward<Operation>(op))).first).get());
+        return ct.insert(std::forward<Operation>(op));
+    }
+
+    [[nodiscard]] auto cached_bin(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b) const noexcept
+        -> edge*
+    {
+        return static_cast<edge*>(ct.find_bin(kind, a, b));
+    }
+
+    auto cache_bin(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b, edge* const res) -> void
+    {
+        ct.insert_bin(kind, a, b, res);
+    }
+
+    [[nodiscard]] auto cached_tern(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b,
+                                   std::uintptr_t const c) const noexcept -> edge*
+    {
+        return static_cast<edge*>(ct.find_tern(kind, a, b, c));
+    }
+
+    auto cache_tern(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b, std::uintptr_t const c,
+                    edge* const res) -> void
+    {
+        ct.insert_tern(kind, a, b, c, res);
     }
 
     [[nodiscard]] auto cof(edge_ptr const& f, var_index const x, bool const a)
@@ -402,6 +486,10 @@ class manager
     {
         assert(f);
 
+        if (w == regw())
+        {
+            return f;
+        }
         return uedge(comb(w, f->w), f->v);
     }
 
@@ -630,130 +718,104 @@ class manager
         assert(f);
         assert(x < var2lvl.size());
 
-        return f->is_const() || var2lvl[f->v->inner.x] > var2lvl[x]
-                   ? false
-                   : f->v->inner.x == x || is_essential(f->v->inner.hi, x) || is_essential(f->v->inner.lo, x);
+        boost::unordered_flat_set<node*> visited;
+        auto const target_lvl = var2lvl[x];
+        auto rec = [&](auto const& self, edge_ptr const& e) noexcept -> bool {
+            if (e->is_const() || var2lvl[e->v->inner.x] > target_lvl)
+            {
+                return false;
+            }
+            if (e->v->inner.x == x)
+            {
+                return true;
+            }
+            if (!visited.insert(e->v.get()).second)
+            {
+                return false;
+            }
+            return self(self, e->v->inner.hi) || self(self, e->v->inner.lo);
+        };
+        return rec(rec, f);
     }
 
-    auto compose(edge_ptr const& f, var_index const x, edge_ptr const& g)
+    auto compose(edge_ptr const& f, std::vector<std::pair<var_index, edge_ptr>> const& subst) -> edge_ptr
     {
         assert(f);
-        assert(x < var_count());
-        assert(g);
 
-        if (f->is_const() || !is_essential(f, x))
+        if (f->is_const() || subst.empty())
         {
             return f;
         }
 
-        detail::compose op{f, x, g};
-        if (auto const* const entry = cached(op))
+        std::vector<edge_ptr> map(var_count());
+        var_index max_lvl = 0;
+        for (auto const& [x, g] : subst)
         {
-            return entry->get_result();
+            assert(x < var_count());
+            assert(g);
+
+            map[x] = g;
+            max_lvl = std::max(max_lvl, var2lvl[x]);
         }
 
-        edge_ptr hi, lo;
-        if (f->v->inner.x == x)
-        {
-            switch (vlist[x].t)
-            {
-                case expansion::S:
-                {
-                    hi = mul(f->v->inner.hi, g);
-                    lo = mul(f->v->inner.lo, complement(g));
-                    break;
-                }
-                case expansion::pD:
-                {
-                    hi = mul(f->v->inner.hi, g);
-                    lo = f->v->inner.lo;
-                    break;
-                }
-                case expansion::nD:
-                {
-                    hi = mul(f->v->inner.hi, complement(g));
-                    lo = f->v->inner.lo;
-                    break;
-                }
-                default: assert(false); std::unreachable();
-            }
-        }
-        else
-        {
-            switch (vlist[f->v->inner.x].t)
-            {
-                case expansion::S:
-                {
-                    hi = mul(vars[f->v->inner.x], compose(f->v->inner.hi, x, g));
-                    lo = mul(complement(vars[f->v->inner.x]), compose(f->v->inner.lo, x, g));
-                    break;
-                }
-                case expansion::pD:
-                {
-                    hi = mul(vars[f->v->inner.x], compose(f->v->inner.hi, x, g));
-                    lo = compose(f->v->inner.lo, x, g);
-                    break;
-                }
-                case expansion::nD:
-                {
-                    hi = mul(complement(vars[f->v->inner.x]), compose(f->v->inner.hi, x, g));
-                    lo = compose(f->v->inner.lo, x, g);
-                    break;
-                }
-                default: assert(false); std::unreachable();
-            }
-        }
-
-        op.set_result(apply(f->w, plus(hi, lo)));
-        return cache(std::move(op))->get_result();
+        auto const reg = regw();
+        // Every visited node* is a descendant of the live root f, so it cannot be collected during this call.
+        boost::unordered_flat_map<node*, edge_ptr> memo;
+        return compose_rec(f, map, max_lvl, reg, memo);
     }
 
-    auto restr(edge_ptr const& f, var_index const x, bool const a)
+    auto compose(edge_ptr const& f, var_index const x, edge_ptr const& g) -> edge_ptr
+    {
+        return compose(f, std::vector<std::pair<var_index, edge_ptr>>{{x, g}});
+    }
+
+    auto restr(edge_ptr const& f, std::vector<std::pair<var_index, bool>> const& assign) -> edge_ptr
     {
         assert(f);
-        assert(x < var_count());
 
-        if (!is_essential(f, x))
+        if (f->is_const() || assign.empty())
         {
             return f;
         }
 
-        if (f->v->inner.x == x)
+        std::vector<std::int8_t> vals(var_count(), -1);
+        var_index max_lvl = 0;
+        for (auto const& [x, a] : assign)
         {
-            // Restriction semantics differs from the cofactor for Davio decompositions.
-            switch (vlist[x].t)
-            {
-                case expansion::S: return cof(f, x, a);
-                case expansion::pD: return apply(f->w, a ? plus(f->v->inner.hi, f->v->inner.lo) : f->v->inner.lo);
-                case expansion::nD: return apply(f->w, a ? f->v->inner.lo : plus(f->v->inner.hi, f->v->inner.lo));
-                default: assert(false); std::unreachable();
-            }
+            assert(x < var_count());
+
+            vals[x] = a ? 1 : 0;
+            max_lvl = std::max(max_lvl, var2lvl[x]);
         }
 
-        detail::restr op{f, x, a};
-        if (auto const* const entry = cached(op))
-        {
-            return entry->get_result();
-        }
-
-        op.set_result(apply(f->w, branch(f->v->inner.x, restr(f->v->inner.hi, x, a), restr(f->v->inner.lo, x, a))));
-        return cache(std::move(op))->get_result();
+        auto const reg = regw();
+        boost::unordered_flat_map<node_ptr, edge_ptr> memo;
+        return restr_rec(f, vals, max_lvl, reg, memo);
     }
 
-    auto exist(edge_ptr const& f, var_index const x)
+    auto restr(edge_ptr const& f, var_index const x, bool const a) -> edge_ptr
     {
-        assert(f);
-        assert(x < var_count());
-
-        return disj(restr(f, x, true), restr(f, x, false));
+        return restr(f, std::vector<std::pair<var_index, bool>>{{x, a}});
     }
 
-    auto forall(edge_ptr const& f, var_index const x)
+    auto exist(edge_ptr const& f, std::vector<var_index> const& xs) -> edge_ptr
     {
-        assert(f);
-        assert(x < var_count());
+        return quantify<true>(f, xs);
+    }
 
-        return conj(restr(f, x, true), restr(f, x, false));
+    auto exist(edge_ptr const& f, var_index const x) -> edge_ptr
+    {
+        return quantify<true>(f, std::vector<var_index>{x});
+    }
+
+    auto forall(edge_ptr const& f, std::vector<var_index> const& xs) -> edge_ptr
+    {
+        return quantify<false>(f, xs);
+    }
+
+    auto forall(edge_ptr const& f, var_index const x) -> edge_ptr
+    {
+        return quantify<false>(f, std::vector<var_index>{x});
     }
 
     // DTL (Decomposition Type List) sifting: optimizes variable order and decomposition types
@@ -832,7 +894,285 @@ class manager
     }
 
   private:
-    using computed_table = boost::unordered_flat_set<std::unique_ptr<operation>, hash, equal>;  // CT
+    using computed_table = detail::op_cache;  // CT
+
+    [[nodiscard]] auto is_shannon_var_above(edge_ptr const& cond, edge_ptr const& hi, edge_ptr const& lo) const noexcept
+        -> bool
+    {
+        if (cond->is_const())
+        {
+            return false;
+        }
+        auto const y = cond->v->inner.x;
+        if (vlist[y].t != expansion::S || cond->v->inner.hi != consts[1] || cond->v->inner.lo != consts[0])
+        {
+            return false;
+        }
+        auto const y_lvl = var2lvl[y];
+        return (hi->is_const() || var2lvl[hi->v->inner.x] > y_lvl) &&
+               (lo->is_const() || var2lvl[lo->v->inner.x] > y_lvl);
+    }
+
+    auto compose_combine_shannon(edge_ptr const& cond, edge_ptr&& hi, edge_ptr&& lo, EWeight const& reg) -> edge_ptr
+    {
+        if (hi == lo || cond == consts[1])
+        {
+            return std::move(hi);
+        }
+        if (cond == consts[0])
+        {
+            return std::move(lo);
+        }
+        if (is_shannon_var_above(cond, hi, lo))
+        {
+            auto const y = cond->v->inner.x;
+            if (cond->w == reg)
+            {
+                return branch(y, std::move(hi), std::move(lo));
+            }
+            if constexpr (std::is_same_v<EWeight, bool>)
+            {
+                return branch(y, std::move(lo), std::move(hi));
+            }
+        }
+        if constexpr (std::is_same_v<EWeight, bool> && std::is_same_v<NValue, bool>)
+        {
+            return ite(cond, std::move(hi), std::move(lo));
+        }
+        else
+        {
+            return plus(mul(std::move(hi), cond), mul(std::move(lo), complement(cond)));
+        }
+    }
+
+    auto compose_step(var_index const x, edge_ptr const& cond, edge_ptr&& hi, edge_ptr&& lo, EWeight const& reg)
+        -> edge_ptr
+    {
+        switch (vlist[x].t)
+        {
+            case expansion::S: return compose_combine_shannon(cond, std::move(hi), std::move(lo), reg);
+            case expansion::pD: return plus(mul(std::move(hi), cond), std::move(lo));
+            case expansion::nD: return plus(mul(std::move(hi), complement(cond)), std::move(lo));
+            default: assert(false); std::unreachable();
+        }
+    }
+
+    auto compose_rec(edge_ptr const& e, std::vector<edge_ptr> const& map, var_index const max_lvl, EWeight const& reg,
+                     boost::unordered_flat_map<node*, edge_ptr>& memo) -> edge_ptr
+    {
+        if (e->is_const() || var2lvl[e->v->inner.x] > max_lvl)
+        {
+            return e;
+        }
+        if (auto const it = memo.find(e->v.get()); it != memo.end())
+        {
+            return e->w == reg ? it->second : apply(e->w, it->second);
+        }
+
+        auto const x = e->v->inner.x;
+        auto const& cond = map[x] ? map[x] : vars[x];
+        edge_ptr res;
+        if (vlist[x].t == expansion::S && cond == consts[1])
+        {
+            res = compose_rec(e->v->inner.hi, map, max_lvl, reg, memo);
+        }
+        else if (vlist[x].t == expansion::S && cond == consts[0])
+        {
+            res = compose_rec(e->v->inner.lo, map, max_lvl, reg, memo);
+        }
+        else
+        {
+            auto hi = compose_rec(e->v->inner.hi, map, max_lvl, reg, memo);
+            auto lo = compose_rec(e->v->inner.lo, map, max_lvl, reg, memo);
+            res = compose_step(x, cond, std::move(hi), std::move(lo), reg);
+        }
+
+        memo.emplace(e->v.get(), res);
+        return e->w == reg ? res : apply(e->w, res);
+    }
+
+    auto restr_assigned_child(var_index const x, bool const a, node const& v) -> edge_ptr
+    {
+        switch (vlist[x].t)
+        {
+            case expansion::S: return a ? v.inner.hi : v.inner.lo;
+            case expansion::pD: return a ? plus(v.inner.hi, v.inner.lo) : v.inner.lo;
+            case expansion::nD: return a ? v.inner.lo : plus(v.inner.hi, v.inner.lo);
+            default: assert(false); std::unreachable();
+        }
+    }
+
+    auto restr_rec(edge_ptr const& e, std::vector<std::int8_t> const& vals, var_index const max_lvl, EWeight const& reg,
+                   boost::unordered_flat_map<node_ptr, edge_ptr>& memo) -> edge_ptr
+    {
+        if (e->is_const() || var2lvl[e->v->inner.x] > max_lvl)
+        {
+            return e;
+        }
+        if (auto const it = memo.find(e->v); it != memo.end())
+        {
+            return e->w == reg ? it->second : apply(e->w, it->second);
+        }
+
+        auto const x = e->v->inner.x;
+        edge_ptr res;
+        if (vals[x] != -1)
+        {
+            res = restr_rec(restr_assigned_child(x, vals[x] != 0, *e->v), vals, max_lvl, reg, memo);
+        }
+        else
+        {
+            res = branch(x, restr_rec(e->v->inner.hi, vals, max_lvl, reg, memo),
+                         restr_rec(e->v->inner.lo, vals, max_lvl, reg, memo));
+        }
+
+        memo.emplace(e->v, res);
+        return e->w == reg ? res : apply(e->w, res);
+    }
+
+    [[nodiscard]] auto all_shannon_vars() const noexcept -> bool
+    {
+        return std::ranges::all_of(vlist, [](auto const& v) -> bool { return v.t == expansion::S; });
+    }
+
+    auto quantify_cofactors(edge_ptr const& e, EWeight const& reg) -> std::pair<edge_ptr, edge_ptr>
+    {
+        auto const x = e->v->inner.x;
+        auto const apply_if = [&](edge_ptr child) -> edge_ptr {
+            return e->w == reg ? std::move(child) : apply(e->w, child);
+        };
+        switch (vlist[x].t)
+        {
+            case expansion::S: return {apply_if(e->v->inner.hi), apply_if(e->v->inner.lo)};
+            case expansion::pD: return {apply_if(plus(e->v->inner.hi, e->v->inner.lo)), apply_if(e->v->inner.lo)};
+            case expansion::nD: return {apply_if(e->v->inner.lo), apply_if(plus(e->v->inner.hi, e->v->inner.lo))};
+            default: assert(false); std::unreachable();
+        }
+    }
+
+    template <bool IsExist>
+    auto quantify_shannon_rec(edge_ptr const& e, bool const neg, std::vector<bool> const& in_set,
+                              var_index const max_lvl, boost::unordered_flat_map<std::uintptr_t, edge_ptr>& memo)
+        -> edge_ptr
+    {
+        if (e->is_const() || var2lvl[e->v->inner.x] > max_lvl)
+        {
+            return neg ? complement(e) : e;
+        }
+
+        bool const eff_neg = (e->w != neg);
+        auto const key = std::bit_cast<std::uintptr_t>(e->v.get()) | static_cast<std::uintptr_t>(eff_neg);
+        if (auto const it = memo.find(key); it != memo.end())
+        {
+            return it->second;
+        }
+
+        auto const x = e->v->inner.x;
+        edge_ptr res;
+        if (in_set[x])
+        {
+            auto r_hi = quantify_shannon_rec<IsExist>(e->v->inner.hi, eff_neg, in_set, max_lvl, memo);
+            if constexpr (IsExist)
+            {
+                res = (r_hi == consts[1])
+                          ? std::move(r_hi)
+                          : disj(r_hi, quantify_shannon_rec<IsExist>(e->v->inner.lo, eff_neg, in_set, max_lvl, memo));
+            }
+            else
+            {
+                res = (r_hi == consts[0])
+                          ? std::move(r_hi)
+                          : conj(r_hi, quantify_shannon_rec<IsExist>(e->v->inner.lo, eff_neg, in_set, max_lvl, memo));
+            }
+        }
+        else
+        {
+            auto r_hi = quantify_shannon_rec<IsExist>(e->v->inner.hi, eff_neg, in_set, max_lvl, memo);
+            auto r_lo = quantify_shannon_rec<IsExist>(e->v->inner.lo, eff_neg, in_set, max_lvl, memo);
+            res = branch(x, std::move(r_hi), std::move(r_lo));
+        }
+
+        memo.emplace(key, res);
+        return res;
+    }
+
+    template <bool IsExist>
+    auto quantify_general_rec(edge_ptr const& e, std::vector<bool> const& in_set, var_index const max_lvl,
+                              EWeight const& reg, boost::unordered_flat_map<edge_ptr, edge_ptr>& memo) -> edge_ptr
+    {
+        if (e->is_const() || var2lvl[e->v->inner.x] > max_lvl)
+        {
+            return e;
+        }
+        if (auto const it = memo.find(e); it != memo.end())
+        {
+            return it->second;
+        }
+
+        auto const x = e->v->inner.x;
+        auto [f1, f0] = quantify_cofactors(e, reg);
+        edge_ptr res;
+        if (in_set[x])
+        {
+            auto r1 = quantify_general_rec<IsExist>(f1, in_set, max_lvl, reg, memo);
+            if constexpr (IsExist)
+            {
+                res = (r1 == consts[1]) ? std::move(r1)
+                                        : disj(r1, quantify_general_rec<IsExist>(f0, in_set, max_lvl, reg, memo));
+            }
+            else
+            {
+                res = (r1 == consts[0]) ? std::move(r1)
+                                        : conj(r1, quantify_general_rec<IsExist>(f0, in_set, max_lvl, reg, memo));
+            }
+        }
+        else
+        {
+            auto r1 = quantify_general_rec<IsExist>(f1, in_set, max_lvl, reg, memo);
+            auto r0 = quantify_general_rec<IsExist>(f0, in_set, max_lvl, reg, memo);
+            res = (vlist[x].t == expansion::S) ? branch(x, std::move(r1), std::move(r0))
+                                               : ite(vars[x], std::move(r1), std::move(r0));
+        }
+
+        memo.emplace(e, res);
+        return res;
+    }
+
+    template <bool IsExist>
+    auto quantify(edge_ptr const& f, std::vector<var_index> const& xs) -> edge_ptr
+    {
+        assert(f);
+
+        if (f->is_const() || xs.empty())
+        {
+            return f;
+        }
+
+        std::vector<bool> in_set(var_count(), false);
+        var_index max_lvl = 0;
+        for (auto const x : xs)
+        {
+            assert(x < var_count());
+
+            in_set[x] = true;
+            max_lvl = std::max(max_lvl, var2lvl[x]);
+        }
+
+        if constexpr (std::is_same_v<EWeight, bool>)
+        {
+            if (all_shannon_vars())
+            {
+                // Bit 0 of node* is always 0 (alignof(node) >= 8), so pack (node*, eff_neg) into 8 bytes.
+                // Every visited node* is a descendant of the live root f and cannot be collected during this call.
+                boost::unordered_flat_map<std::uintptr_t, edge_ptr> memo;
+                return quantify_shannon_rec<IsExist>(f, false, in_set, max_lvl, memo);
+            }
+        }
+
+        // General path for Davio decompositions or non-boolean edge weights.
+        boost::unordered_flat_map<edge_ptr, edge_ptr> memo;
+        return quantify_general_rec<IsExist>(f, in_set, max_lvl, regw(), memo);
+    }
 
     struct dtl_sift_result
     {
@@ -957,14 +1297,12 @@ class manager
         return res;
     }
 
-    auto exchange(var_index const lvl)  // NOLINT(readability-function-cognitive-complexity)
+    auto exchange(var_index const lvl) -> std::ptrdiff_t  // NOLINT(readability-function-cognitive-complexity)
     {
         if (lvl == var_count() - 1)
         {  // level below contains only constants
-            return;
+            return 0;
         }
-
-        gc();  // ensure that dead nodes are not swapped
 
         auto const x = lvl2var[lvl];
         auto const y = lvl2var[lvl + 1];
@@ -975,66 +1313,80 @@ class manager
             return hi_has_y || lo_has_y;
         };
 
-        // look ahead to determine how many swaps need to be performed
-        auto const max_swaps_needed =
-            std::ranges::fold_left(vlist[x].ntable, 0uz, [swap_is_needed](std::size_t const sum, auto const& v) {
-                return swap_is_needed(v->inner.hi, v->inner.lo) ? sum + 2 : sum;  // two branches must be made per swap
-            });
-        if (vlist[x].ntable.size() + max_swaps_needed > vlist[x].ntable.max_load())
-        {  // prevent rehashing during swapping, as it invalidates iterators
-            vlist[x].ntable.rehash(
-                std::max(2 * vlist[x].ntable.bucket_count(),
-                         static_cast<std::size_t>(std::ceil((vlist[x].ntable.size() + max_swaps_needed) /
-                                                            vlist[x].ntable.max_load_factor()))));
+        auto const before_nodes = vlist[x].ntable.size() + vlist[y].ntable.size();
 
-            assert(vlist[x].ntable.size() + max_swaps_needed <= vlist[x].ntable.max_load());
+        std::vector<node_ptr> to_swap;
+        for (auto const& v : vlist[x].ntable)
+        {
+            if (swap_is_needed(v->inner.hi, v->inner.lo))
+            {
+                to_swap.push_back(v);
+            }
         }
 
-        for (auto node_it = vlist[x].ntable.begin(); node_it != vlist[x].ntable.end();)
+        if (to_swap.empty())
         {
-            if (swap_is_needed((*node_it)->inner.hi, (*node_it)->inner.lo))  // level swap is a local transformation
+            std::swap(lvl2var[lvl], lvl2var[lvl + 1]);
+            std::swap(var2lvl[x], var2lvl[y]);
+            return 0;
+        }
+
+        in_exchange = true;
+
+        for (auto const& v : to_swap)
+        {
+            vlist[x].ntable.erase(v);
+        }
+
+        boost::unordered_flat_map<node*, node_ptr> redirects;
+        for (auto& v : to_swap)
+        {
+            auto& br = v->inner;
+            auto hi = branch(x, cof(br.hi, y, true), cof(br.lo, y, true));
+            br.lo = branch(x, cof(br.hi, y, false), cof(br.lo, y, false));
+            br.hi = std::move(hi);
+            br.x = y;
+
+            auto const [it, inserted] = vlist[y].ntable.insert(v);
+            if (!inserted)
+            {  // insertion failed (edge case) => same node already exists
+                redirects.emplace(v.get(), *it);
+            }
+        }
+        to_swap.clear();
+
+        if (!redirects.empty())
+        {
+            boost::unordered_flat_set<edge_ptr, hash, equal> tmp;
+            for (auto edge_it = vlist[x].etable.begin(); edge_it != vlist[x].etable.end();)
             {
-                auto v = *node_it;  // to ensure existing references are not lost
-                node_it = vlist[x].ntable.erase(node_it);
-
-                auto& br = v->inner;
-                auto hi = branch(x, cof(br.hi, y, true), cof(br.lo, y, true));
-                br.lo = branch(x, cof(br.hi, y, false), cof(br.lo, y, false));
-                br.hi = std::move(hi);
-                br.x = y;
-
-                if (!vlist[y].ntable.insert(v).second)
-                {  // insertion failed (edge case) => same node already exists
-                    auto const& orig_v = *vlist[y].ntable.find(v);
-                    boost::unordered_flat_set<edge_ptr, hash, equal> tmp;
-                    for (auto edge_it = vlist[x].etable.begin(); edge_it != vlist[x].etable.end();)
-                    {
-                        if ((*edge_it)->v == v)
-                        {  // redirect incoming edge of duplicated node to original node
-                            auto e = *edge_it;
-                            edge_it = vlist[x].etable.erase(edge_it);
-
-                            e->v = orig_v;
-
-                            tmp.insert(e);
-                        }
-                        else
-                        {
-                            ++edge_it;
-                        }
-                    }
-                    vlist[x].etable.merge(tmp);
+                if ((*edge_it)->is_dead())
+                {
+                    edge_it = vlist[x].etable.erase(edge_it);
+                    continue;
+                }
+                if (auto const rit = redirects.find((*edge_it)->v.get()); rit != redirects.end())
+                {  // redirect incoming edge of duplicated node to original node
+                    auto e = *edge_it;
+                    edge_it = vlist[x].etable.erase(edge_it);
+                    e->v = rit->second;
+                    tmp.insert(std::move(e));
+                }
+                else
+                {
+                    ++edge_it;
                 }
             }
-            else
-            {
-                ++node_it;
-            }
+            vlist[x].etable.merge(tmp);
         }
 
         for (auto it = vlist[x].etable.begin(); it != vlist[x].etable.end();)
-        {  // reassign edges pointing to swapped nodes
-            if ((*it)->v->inner.x == y)
+        {  // reassign edges pointing to swapped nodes (and drop dead x-edges)
+            if ((*it)->is_dead())
+            {
+                it = vlist[x].etable.erase(it);
+            }
+            else if ((*it)->v->inner.x == y)
             {
                 vlist[y].etable.insert(*it);
                 it = vlist[x].etable.erase(it);
@@ -1048,7 +1400,19 @@ class manager
         std::swap(lvl2var[lvl], lvl2var[lvl + 1]);
         std::swap(var2lvl[x], var2lvl[y]);
 
-        gc();  // clean up possible dead nodes
+        // Local 2-level cleanup (top-down: y is now at lvl, x is now at lvl + 1).
+        auto cleanup = [](auto& ut) {
+            boost::unordered::erase_if(ut, [](auto const& item) { return item->is_dead(); });
+        };
+        cleanup(vlist[y].etable);
+        cleanup(vlist[y].ntable);
+        cleanup(vlist[x].etable);
+        cleanup(vlist[x].ntable);
+
+        in_exchange = false;
+
+        auto const after_nodes = vlist[x].ntable.size() + vlist[y].ntable.size();
+        return static_cast<std::ptrdiff_t>(after_nodes) - static_cast<std::ptrdiff_t>(before_nodes);
     }
 
     template <class T>
@@ -1057,9 +1421,13 @@ class manager
         auto const& search = ut.find(&obj);
         if (search == ut.end())
         {
-            if (ut.size() == ut.max_load() && heap_usage() > cfg.heap_mem_limit)
+            if (!in_exchange && ut.size() == ut.max_load() && heap_usage() > cfg.heap_mem_limit)
             {  // try GC to avoid expensive rehashing
                 gc();
+                if (ut.size() * 5 > ut.max_load() * 4)
+                {  // avoid GC thrashing when this UT is mostly live
+                    ut.rehash(ut.bucket_count() * 2);
+                }
             }
             return *ut.insert(boost::intrusive_ptr<T>{new T{std::forward<T>(obj)}}).first;
         }
@@ -1091,71 +1459,65 @@ class manager
         bytes += consts.capacity() * sizeof(edge_ptr);
 
         // cached operations
-        bytes += ct.size() * sizeof(operation);
-        bytes += ct.bucket_count() * sizeof(std::unique_ptr<operation>);
+        bytes += ct.size() * sizeof(computed_table::slot);
 
         return bytes;
     }
 
-    auto sift(var_index const lvl_x, var_index const lvl_y)
+    auto sift(var_index const lvl_x, var_index const lvl_y) -> std::ptrdiff_t
     {
         if (lvl_x == lvl_y)
         {
-            return;
+            return 0;
         }
 
+        std::ptrdiff_t delta = 0;
         if (lvl_x < lvl_y)
         {
             for (auto const lvl : std::views::iota(lvl_x, lvl_y))  // [lvl_x, lvl_y)
             {
-                exchange(lvl);
+                delta += exchange(lvl);
             }
         }
         else
         {
             for (auto const lvl : std::views::iota(lvl_y, lvl_x) | std::views::reverse)
             {
-                exchange(lvl);
+                delta += exchange(lvl);
             }
         }
+        return delta;
     }
 
-    auto sift_down(var_index lvl, std::pair<var_index, std::size_t>& min)
+    auto sift_down(var_index lvl, std::size_t& curr_nodes, std::pair<var_index, std::size_t>& min, std::size_t& limit)
     {
-        auto prev_ncount = 0uz;
-        auto curr_ncount = 0uz;
-        while (lvl + 1 < var_count() && static_cast<decltype(cfg.max_node_growth)>(prev_ncount) * cfg.max_node_growth >=
-                                            static_cast<decltype(cfg.max_node_growth)>(curr_ncount))
+        while (lvl + 1 < var_count() && curr_nodes <= limit)
         {
-            prev_ncount = node_count();
-            exchange(lvl++);
-            curr_ncount = node_count();
+            curr_nodes = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(curr_nodes) + exchange(lvl++));
 
-            if (curr_ncount < min.second)
+            if (curr_nodes < min.second)
             {
-                min = {lvl, curr_ncount};
+                min = {lvl, curr_nodes};
+                limit =
+                    std::min(limit, static_cast<std::size_t>(static_cast<double>(curr_nodes) * cfg.max_node_growth));
             }
         }
 
         return lvl;
     }
 
-    auto sift_up(var_index lvl, std::pair<var_index, std::size_t>& min)
+    auto sift_up(var_index lvl, std::size_t& curr_nodes, std::pair<var_index, std::size_t>& min, std::size_t& limit)
     {
-        auto prev_ncount = 0uz;
-        auto curr_ncount = 0uz;
-        while (lvl > 0 && static_cast<decltype(cfg.max_node_growth)>(prev_ncount) * cfg.max_node_growth >=
-                              static_cast<decltype(cfg.max_node_growth)>(curr_ncount))
+        while (lvl > 0 && curr_nodes <= limit)
         {
             --lvl;
+            curr_nodes = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(curr_nodes) + exchange(lvl));
 
-            prev_ncount = node_count();
-            exchange(lvl);
-            curr_ncount = node_count();
-
-            if (curr_ncount < min.second)
+            if (curr_nodes < min.second)
             {
-                min = {lvl, curr_ncount};
+                min = {lvl, curr_nodes};
+                limit =
+                    std::min(limit, static_cast<std::size_t>(static_cast<double>(curr_nodes) * cfg.max_node_growth));
             }
         }
 
@@ -1193,6 +1555,8 @@ class manager
     std::vector<edge_ptr> vars;  // DD variables that are never cleared
 
     std::vector<variable<EWeight, NValue>> vlist;  // variable list
+
+    bool in_exchange{false};
 };
 
 }  // namespace freddy::detail

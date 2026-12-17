@@ -7,14 +7,12 @@
 #include "freddy/config.hpp"                     // config
 #include "freddy/detail/manager.hpp"             // detail::manager
 #include "freddy/detail/node.hpp"                // detail::edge_ptr
-#include "freddy/detail/operation/antiv.hpp"     // detail::antiv
-#include "freddy/detail/operation/conj.hpp"      // detail::conj
-#include "freddy/detail/operation/ite.hpp"       // detail::ite
 #include "freddy/detail/operation/sharpsat.hpp"  // detail::sharpsat
 #include "freddy/expansion.hpp"                  // expansion::S
 
 #include <algorithm>    // std::ranges::transform
 #include <array>        // std::array
+#include <bit>          // std::bit_cast
 #include <cassert>      // assert
 #include <cstdint>      // std::int32_t
 #include <iostream>     // std::cout
@@ -157,11 +155,19 @@ class bdd final  // binary decision diagram
 
     [[nodiscard]] auto compose(var_index, bdd const&) const;
 
+    [[nodiscard]] auto compose(std::vector<std::pair<var_index, bdd>> const&) const;
+
     [[nodiscard]] auto restr(var_index, bool) const;
+
+    [[nodiscard]] auto restr(std::vector<std::pair<var_index, bool>> const&) const;
 
     [[nodiscard]] auto exist(var_index) const;
 
+    [[nodiscard]] auto exist(std::vector<var_index> const&) const;
+
     [[nodiscard]] auto forall(var_index) const;
+
+    [[nodiscard]] auto forall(std::vector<var_index> const&) const;
 
     [[nodiscard]] auto sharpsat() const;
 
@@ -246,50 +252,89 @@ class bdd_manager final : public detail::manager<bool, bool>
     static auto transform(std::vector<bdd> const& gs) -> std::vector<edge_ptr>
     {
         std::vector<edge_ptr> fs(gs.size());
-        std::ranges::transform(gs, fs.begin(), [](auto const& g) { return g.f; });
+        std::ranges::transform(gs, fs.begin(), [](auto const& g) -> edge_ptr { return g.f; });
         return fs;
     }
 
-    auto antiv(edge_ptr const& f, edge_ptr const& g)
+    static auto ptr_key(node const* const n, bool const neg = false) noexcept -> std::uintptr_t
+    {
+        return std::bit_cast<std::uintptr_t>(n) | static_cast<std::uintptr_t>(neg);
+    }
+
+    auto antiv_rec(node* const fn, node* const gn) -> edge_ptr
+    {
+        if (fn == gn)
+        {
+            return constant(0);
+        }
+        if (fn->is_const())
+        {
+            return uedge(false, node_ptr{gn});
+        }
+        if (gn->is_const())
+        {
+            return uedge(false, node_ptr{fn});
+        }
+
+        auto kf = ptr_key(fn);
+        auto kg = ptr_key(gn);
+        if (kf > kg)
+        {
+            std::swap(kf, kg);
+        }
+
+        if (auto* const hit = cached_bin(detail::op_kind::ANTIV, kf, kg))
+        {
+            return edge_ptr{hit};
+        }
+
+        auto const fx = fn->br().x;
+        auto const gx = gn->br().x;
+        auto const x = var_level(fx) <= var_level(gx) ? fx : gx;
+        bool const f_at_x = (fx == x);
+        bool const g_at_x = (gx == x);
+
+        auto* const f_hi_node = f_at_x ? fn->br().hi->ch().get() : fn;
+        auto* const g_hi_node = g_at_x ? gn->br().hi->ch().get() : gn;
+        bool const f_hi_w = f_at_x ? fn->br().hi->weight() : false;
+        bool const g_hi_w = g_at_x ? gn->br().hi->weight() : false;
+
+        auto hi = antiv_rec(f_hi_node, g_hi_node);
+        if (f_hi_w != g_hi_w)
+        {
+            hi = complement(hi);
+        }
+
+        // Normalized BDD low edges are always uncomplemented.
+        auto lo = antiv_rec(f_at_x ? fn->br().lo->ch().get() : fn, g_at_x ? gn->br().lo->ch().get() : gn);
+
+        auto res = branch(x, std::move(hi), std::move(lo));
+        cache_bin(detail::op_kind::ANTIV, kf, kg, res.get());
+        return res;
+    }
+
+    auto antiv(edge_ptr const& f, edge_ptr const& g) -> edge_ptr
     {
         assert(f);
         assert(g);
 
-        if (f == constant(0))
+        auto* const fn = f->ch().get();
+        auto* const gn = g->ch().get();
+        if (fn == gn)
         {
-            return g;
+            return constant(f->weight() != g->weight() ? 1 : 0);
         }
-        if (g == constant(0))
+        if (fn->is_const())
         {
-            return f;
+            return f->weight() ? complement(g) : g;
         }
-        if (f == constant(1))
+        if (gn->is_const())
         {
-            return complement(g);
-        }
-        if (g == constant(1))
-        {
-            return complement(f);
-        }
-        if (f == g)
-        {
-            return constant(0);
-        }
-        if (f == complement(g))
-        {
-            return constant(1);
+            return g->weight() ? complement(f) : f;
         }
 
-        detail::antiv op{f, g};
-        if (auto const* const entry = cached(op))
-        {
-            return entry->get_result();
-        }
-
-        auto const x = top_var(f, g);
-
-        op.set_result(branch(x, antiv(cof(f, x, true), cof(g, x, true)), antiv(cof(f, x, false), cof(g, x, false))));
-        return cache(std::move(op))->get_result();
+        auto res = antiv_rec(fn, gn);
+        return (f->weight() != g->weight()) ? complement(res) : res;
     }
 
     auto sharpsat(edge_ptr const& f)
@@ -317,77 +362,6 @@ class bdd_manager final : public detail::manager<bool, bool>
         return cache(std::move(op))->get_result();
     }
 
-    auto simplify(edge_ptr const& f, edge_ptr& g, edge_ptr& h) const noexcept
-    {
-        if (f == g)
-        {  // ite(f, f, h) => ite(f, 1, h)
-            g = constant(1);
-            return 1;
-        }
-        if (f == h)
-        {  // ite(f, g, f) => ite(f, g, 0)
-            h = constant(0);
-            return 2;
-        }
-        if (f->ch() == h->ch() && f->weight() != h->weight())
-        {  // ite(f, g, ~f) => ite(f, g, 1)
-            h = constant(1);
-            return 3;
-        }
-        if (f->ch() == g->ch() && f->weight() != g->weight())
-        {  // ite(f, ~f, h) => ite(f, 0, h)
-            g = constant(0);
-            return 4;
-        }
-        return 0;
-    }
-
-    auto std_triple(std::int32_t const simpl, edge_ptr& f, edge_ptr& g, edge_ptr& h)
-    {
-        switch (simpl)
-        {
-            case 1:
-                assert(!h->is_const());
-
-                if (lvl_ge(f->ch()->br().x, h->ch()->br().x))
-                {  // ite(f, 1, h) == ite(h, 1, f)
-                    std::swap(f, h);
-                }
-                break;
-            case 2:
-                assert(!g->is_const());
-
-                if (lvl_ge(f->ch()->br().x, g->ch()->br().x))
-                {  // ite(f, g, 0) == ite(g, f, 0)
-                    std::swap(f, g);
-                }
-                break;
-            case 3:
-                assert(!g->is_const());
-
-                if (lvl_ge(f->ch()->br().x, g->ch()->br().x))
-                {  // ite(f, g, 1) == ite(~g, ~f, 1)
-                    std::swap(f, g);
-
-                    f = complement(f);
-                    g = complement(g);
-                }
-                break;
-            case 4:
-                assert(!h->is_const());
-
-                if (lvl_ge(f->ch()->br().x, h->ch()->br().x))
-                {  // ite(f, 0, h) == ite(~h, 0, ~f)
-                    std::swap(f, h);
-
-                    f = complement(f);
-                    h = complement(h);
-                }
-                break;
-            default: assert(false); std::unreachable();
-        }
-    }
-
     [[nodiscard]] auto agg(bool const& w, bool const& val) const noexcept -> bool override
     {
         return w != val;  // XOR
@@ -405,38 +379,85 @@ class bdd_manager final : public detail::manager<bool, bool>
         return f->weight() ? uedge(false, f->ch()) : uedge(true, f->ch());
     }
 
+    auto apply(bool const& w, edge_ptr const& f) -> edge_ptr override
+    {
+        assert(f);
+
+        return w ? uedge(!f->weight(), f->ch()) : f;
+    }
+
+    auto conj_rec(edge* const fe, bool const fflip, edge* const ge, bool const gflip) -> edge_ptr
+    {
+        bool const fneg = (fe->weight() != fflip);
+        bool const gneg = (ge->weight() != gflip);
+        auto* const fn = fe->ch().get();
+        auto* const gn = ge->ch().get();
+
+        if (fn->is_const())
+        {
+            if (!fneg)
+            {
+                return constant(0);
+            }
+            return gflip ? uedge(gneg, ge->ch()) : edge_ptr{ge};
+        }
+        if (gn->is_const())
+        {
+            if (!gneg)
+            {
+                return constant(0);
+            }
+            return fflip ? uedge(fneg, fe->ch()) : edge_ptr{fe};
+        }
+        if (fn == gn)
+        {
+            if (fneg != gneg)
+            {
+                return constant(0);
+            }
+            return fflip ? uedge(fneg, fe->ch()) : edge_ptr{fe};
+        }
+
+        auto kf = ptr_key(fn, fneg);
+        auto kg = ptr_key(gn, gneg);
+        if (kf > kg)
+        {
+            std::swap(kf, kg);
+        }
+
+        if (auto* const hit = cached_bin(detail::op_kind::CONJ, kf, kg))
+        {
+            return edge_ptr{hit};
+        }
+
+        auto const fx = fn->br().x;
+        auto const gx = gn->br().x;
+        auto const x = var_level(fx) <= var_level(gx) ? fx : gx;
+        bool const f_at_x = (fx == x);
+        bool const g_at_x = (gx == x);
+
+        auto* const f_hi = f_at_x ? fn->br().hi.get() : fe;
+        auto* const f_lo = f_at_x ? fn->br().lo.get() : fe;
+        bool const f_cflip = f_at_x ? fneg : fflip;
+
+        auto* const g_hi = g_at_x ? gn->br().hi.get() : ge;
+        auto* const g_lo = g_at_x ? gn->br().lo.get() : ge;
+        bool const g_cflip = g_at_x ? gneg : gflip;
+
+        auto hi = conj_rec(f_hi, f_cflip, g_hi, g_cflip);
+        auto lo = conj_rec(f_lo, f_cflip, g_lo, g_cflip);
+
+        auto res = branch(x, std::move(hi), std::move(lo));
+        cache_bin(detail::op_kind::CONJ, kf, kg, res.get());
+        return res;
+    }
+
     auto conj(edge_ptr const& f, edge_ptr const& g) -> edge_ptr override
     {
         assert(f);
         assert(g);
 
-        if (f == constant(0) || g == constant(0))
-        {  // something conjugated with 0 is 0
-            return constant(0);
-        }
-        if (f == constant(1))
-        {  // 1g == g
-            return g;
-        }
-        if (g == constant(1))
-        {  // f1 == f
-            return f;
-        }
-        if (f->ch() == g->ch())
-        {  // check for complement
-            return f->weight() == g->weight() ? f : constant(0);
-        }
-
-        detail::conj op{f, g};
-        if (auto const* const entry = cached(op))
-        {
-            return entry->get_result();
-        }
-
-        auto const x = top_var(f, g);
-
-        op.set_result(branch(x, conj(cof(f, x, true), cof(g, x, true)), conj(cof(f, x, false), cof(g, x, false))));
-        return cache(std::move(op))->get_result();
+        return conj_rec(f.get(), false, g.get(), false);
     }
 
     auto denorm_high(edge_ptr const& f) -> edge_ptr override
@@ -451,7 +472,145 @@ class bdd_manager final : public detail::manager<bool, bool>
 
     auto disj(edge_ptr const& f, edge_ptr const& g) -> edge_ptr override
     {
-        return complement(conj(complement(f), complement(g)));
+        assert(f);
+        assert(g);
+
+        return complement(conj_rec(f.get(), true, g.get(), true));
+    }
+
+    auto materialize(edge* const e, bool const flip, bool const neg) -> edge_ptr
+    {
+        return flip ? uedge(neg, e->ch()) : edge_ptr{e};
+    }
+
+    [[nodiscard]] auto ite_top_var(var_index const fx, var_index const gx, var_index const hx) const noexcept
+        -> var_index
+    {
+        auto x = fx;
+        auto xl = var_level(fx);
+        if (auto const gl = var_level(gx); gl < xl)
+        {
+            x = gx;
+            xl = gl;
+        }
+        if (var_level(hx) < xl)
+        {
+            x = hx;
+        }
+        return x;
+    }
+
+    auto ite_terminal(edge* const fe, bool const fflip, edge* const ge, bool const gflip, edge* const he,
+                      bool const hflip) -> edge_ptr
+    {
+        bool const fneg = (fe->weight() != fflip);
+        bool const gneg = (ge->weight() != gflip);
+        bool const hneg = (he->weight() != hflip);
+        auto const* const fn = fe->ch().get();
+        auto const* const gn = ge->ch().get();
+        auto const* const hn = he->ch().get();
+
+        if (fn->is_const())
+        {
+            return fneg ? materialize(ge, gflip, gneg) : materialize(he, hflip, hneg);
+        }
+        if (gn == hn && gneg == hneg)
+        {
+            return materialize(ge, gflip, gneg);
+        }
+        if (gn->is_const() && hn->is_const())
+        {
+            return gneg ? materialize(fe, fflip, fneg) : materialize(fe, !fflip, !fneg);
+        }
+        return {};
+    }
+
+    auto ite_binary_case(edge* const fe, bool const fflip, edge* const ge, bool const gflip, edge* const he,
+                         bool const hflip) -> edge_ptr
+    {
+        auto* const fn = fe->ch().get();
+        auto* const gn = ge->ch().get();
+        auto* const hn = he->ch().get();
+        bool const gneg = (ge->weight() != gflip);
+        bool const hneg = (he->weight() != hflip);
+
+        if (gn == fn || gn->is_const())
+        {
+            bool const g_is_one = (gn == fn) ? !gneg : gneg;
+            return g_is_one ? complement(conj_rec(fe, !fflip, he, !hflip)) : conj_rec(fe, !fflip, he, hflip);
+        }
+        if (hn == fn || hn->is_const())
+        {
+            return hneg ? complement(conj_rec(fe, fflip, ge, !gflip)) : conj_rec(fe, fflip, ge, gflip);
+        }
+        if (gn == hn)
+        {
+            // h == ~g => ite(f, g, ~g) == (fn ^ gn) ^ !gneg
+            auto res = antiv_rec(fn, gn);
+            return !gneg ? complement(res) : res;
+        }
+        return {};
+    }
+
+    auto ite_rec(edge* const fe, bool fflip, edge* ge, bool gflip, edge* he, bool hflip) -> edge_ptr
+    {
+        if (auto term = ite_terminal(fe, fflip, ge, gflip, he, hflip))
+        {
+            return term;
+        }
+
+        // Canonicalize f to regular: ite(~f, g, h) == ite(f, h, g).
+        if (fe->weight() != fflip)
+        {
+            std::swap(ge, he);
+            std::swap(gflip, hflip);
+            fflip = fe->weight();
+        }
+
+        if (auto bin = ite_binary_case(fe, fflip, ge, gflip, he, hflip))
+        {
+            return bin;
+        }
+
+        // Pull complement out of g: ite(f, ~g, h) == ~ite(f, g, ~h).
+        bool const out_neg = (ge->weight() != gflip);
+        if (out_neg)
+        {
+            gflip = !gflip;
+            hflip = !hflip;
+        }
+
+        auto* const fn = fe->ch().get();
+        auto* const gn = ge->ch().get();
+        auto* const hn = he->ch().get();
+        bool const hneg = (he->weight() != hflip);
+
+        auto const kf = ptr_key(fn);
+        auto const kg = ptr_key(gn);
+        auto const kh = ptr_key(hn, hneg);
+
+        if (auto* const hit = cached_tern(detail::op_kind::ITE, kf, kg, kh))
+        {
+            return out_neg ? complement(edge_ptr{hit}) : edge_ptr{hit};
+        }
+
+        auto const fx = fn->br().x;
+        auto const gx = gn->br().x;
+        auto const hx = hn->br().x;
+        auto const x = ite_top_var(fx, gx, hx);
+
+        bool const f_at_x = (fx == x);
+        bool const g_at_x = (gx == x);
+        bool const h_at_x = (hx == x);
+
+        auto hi = ite_rec(f_at_x ? fn->br().hi.get() : fe, f_at_x ? false : fflip, g_at_x ? gn->br().hi.get() : ge,
+                          g_at_x ? false : gflip, h_at_x ? hn->br().hi.get() : he, h_at_x ? hneg : hflip);
+        auto lo = ite_rec(f_at_x ? fn->br().lo.get() : fe, f_at_x ? false : fflip, g_at_x ? gn->br().lo.get() : ge,
+                          g_at_x ? false : gflip, h_at_x ? hn->br().lo.get() : he, h_at_x ? hneg : hflip);
+
+        auto res = branch(x, std::move(hi), std::move(lo));
+        cache_tern(detail::op_kind::ITE, kf, kg, kh, res.get());
+        return out_neg ? complement(res) : res;
     }
 
     [[nodiscard]] auto expanded(edge_ptr const& f, bool, expansion) const noexcept -> edge_ptr override
@@ -465,42 +624,7 @@ class bdd_manager final : public detail::manager<bool, bool>
         assert(g);
         assert(h);
 
-        auto const ret = simplify(f, g, h);
-
-        // terminal cases
-        if (f == constant(0))
-        {
-            return h;
-        }
-        if (f == constant(1) || g == h)
-        {
-            return g;
-        }
-        if (h == constant(0) && g == constant(1))
-        {
-            return f;
-        }
-        if (g == constant(0) && h == constant(1))
-        {
-            return complement(f);
-        }
-
-        if (ret != 0)
-        {
-            std_triple(ret, f, g, h);
-        }
-
-        detail::ite op{f, g, h};
-        if (auto const* const entry = cached(op))
-        {
-            return entry->get_result();
-        }
-
-        auto const x = f->ch()->br().x == top_var(f, g) ? top_var(f, h) : top_var(g, h);
-
-        op.set_result(branch(x, ite(cof(f, x, true), cof(g, x, true), cof(h, x, true)),
-                             ite(cof(f, x, false), cof(g, x, false), cof(h, x, false))));
-        return cache(std::move(op))->get_result();
+        return ite_rec(f.get(), false, g.get(), false, h.get(), false);
     }
 
     [[nodiscard]] auto merge(bool const& val1, bool const& val2) const noexcept -> bool override
@@ -665,11 +789,33 @@ inline auto bdd::compose(var_index const x, bdd const& g) const
     return bdd{mgr->compose(f, x, g.f), mgr};
 }
 
+inline auto bdd::compose(std::vector<std::pair<var_index, bdd>> const& subst) const
+{
+    assert(mgr);
+
+    std::vector<std::pair<var_index, detail::edge_ptr<bool, bool>>> edges;
+    edges.reserve(subst.size());
+    for (auto const& [x, g] : subst)
+    {
+        assert(mgr == g.mgr);
+
+        edges.emplace_back(x, g.f);
+    }
+    return bdd{mgr->compose(f, edges), mgr};
+}
+
 inline auto bdd::restr(var_index const x, bool const a) const
 {
     assert(mgr);
 
     return bdd{mgr->restr(f, x, a), mgr};
+}
+
+inline auto bdd::restr(std::vector<std::pair<var_index, bool>> const& assign) const
+{
+    assert(mgr);
+
+    return bdd{mgr->restr(f, assign), mgr};
 }
 
 inline auto bdd::exist(var_index const x) const
@@ -679,11 +825,25 @@ inline auto bdd::exist(var_index const x) const
     return bdd{mgr->exist(f, x), mgr};
 }
 
+inline auto bdd::exist(std::vector<var_index> const& xs) const
+{
+    assert(mgr);
+
+    return bdd{mgr->exist(f, xs), mgr};
+}
+
 inline auto bdd::forall(var_index const x) const
 {
     assert(mgr);
 
     return bdd{mgr->forall(f, x), mgr};
+}
+
+inline auto bdd::forall(std::vector<var_index> const& xs) const
+{
+    assert(mgr);
+
+    return bdd{mgr->forall(f, xs), mgr};
 }
 
 inline auto bdd::sharpsat() const
