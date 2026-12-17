@@ -157,11 +157,19 @@ class bdd final  // binary decision diagram
 
     [[nodiscard]] auto compose(var_index, bdd const&) const;
 
+    [[nodiscard]] auto compose(std::vector<std::pair<var_index, bdd>> const&) const;
+
     [[nodiscard]] auto restr(var_index, bool) const;
+
+    [[nodiscard]] auto restr(std::vector<std::pair<var_index, bool>> const&) const;
 
     [[nodiscard]] auto exist(var_index) const;
 
+    [[nodiscard]] auto exist(std::vector<var_index> const&) const;
+
     [[nodiscard]] auto forall(var_index) const;
+
+    [[nodiscard]] auto forall(std::vector<var_index> const&) const;
 
     [[nodiscard]] auto sharpsat() const;
 
@@ -636,11 +644,33 @@ inline auto bdd::compose(var_index const x, bdd const& g) const
     return bdd{mgr->compose(f, x, g.f), mgr};
 }
 
+inline auto bdd::compose(std::vector<std::pair<var_index, bdd>> const& subst) const
+{
+    assert(mgr);
+
+    std::vector<std::pair<var_index, detail::edge_ptr<bool, bool>>> edges;
+    edges.reserve(subst.size());
+    for (auto const& [x, g] : subst)
+    {
+        assert(mgr == g.mgr);
+
+        edges.emplace_back(x, g.f);
+    }
+    return bdd{mgr->compose(f, edges), mgr};
+}
+
 inline auto bdd::restr(var_index const x, bool const a) const
 {
     assert(mgr);
 
     return bdd{mgr->restr(f, x, a), mgr};
+}
+
+inline auto bdd::restr(std::vector<std::pair<var_index, bool>> const& assign) const
+{
+    assert(mgr);
+
+    return bdd{mgr->restr(f, assign), mgr};
 }
 
 inline auto bdd::exist(var_index const x) const
@@ -650,11 +680,25 @@ inline auto bdd::exist(var_index const x) const
     return bdd{mgr->exist(f, x), mgr};
 }
 
+inline auto bdd::exist(std::vector<var_index> const& xs) const
+{
+    assert(mgr);
+
+    return bdd{mgr->exist(f, xs), mgr};
+}
+
 inline auto bdd::forall(var_index const x) const
 {
     assert(mgr);
 
     return bdd{mgr->forall(f, x), mgr};
+}
+
+inline auto bdd::forall(std::vector<var_index> const& xs) const
+{
+    assert(mgr);
+
+    return bdd{mgr->forall(f, xs), mgr};
 }
 
 inline auto bdd::sharpsat() const
