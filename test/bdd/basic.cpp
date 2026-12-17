@@ -89,7 +89,7 @@ TEST_CASE("BDD can be characterized", "[basic]")
 
     SECTION("#Edges is determined")
     {
-        CHECK(mgr.edge_count() == 12);
+        CHECK(mgr.edge_count() == 10);
     }
 
     SECTION("#Nodes is determined")

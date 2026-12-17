@@ -1,5 +1,6 @@
 #pragma once
 
+#include "freddy/detail/common.hpp"
 #include "freddy/detail/operation.hpp"
 
 #include <algorithm>
@@ -26,10 +27,24 @@ class op_cache final
     static constexpr std::size_t inline_align = 8uz;
     static constexpr std::size_t min_slots = 131'072uz;         // 8 MiB
     static constexpr std::size_t hard_max_slots = 4'194'304uz;  // 256 MiB
+    static constexpr std::uint64_t pod_flag = 1ull << 31u;
+
+    struct pod_entry
+    {
+        std::uintptr_t a;
+        std::uintptr_t b;
+        std::uintptr_t c;
+        void* res;
+        op_kind kind;
+    };
+
+    static_assert(sizeof(pod_entry) <= inline_capacity && alignof(pod_entry) <= inline_align);
+    static_assert(std::is_trivially_copyable_v<pod_entry> && std::is_trivially_destructible_v<pod_entry>);
 
     struct alignas(64) slot
     {
-        // High 32 bits: generation (0 = empty). Low 32 bits: upper 32 bits of operation hash.
+        // High 32 bits: generation (0 = empty). Bit 31: 1 = POD pod_entry, 0 = polymorphic operation.
+        // Low 31 bits: upper 31 bits of operation hash.
         std::uint64_t tag{0};
         alignas(inline_align) std::byte storage[inline_capacity];
 
@@ -41,6 +56,11 @@ class op_cache final
         [[nodiscard]] auto as_op_mut() noexcept -> operation*
         {
             return std::launder(reinterpret_cast<operation*>(storage));
+        }
+
+        [[nodiscard]] auto as_pod() const noexcept -> pod_entry const*
+        {
+            return std::launder(reinterpret_cast<pod_entry const*>(storage));
         }
     };
 
@@ -166,7 +186,7 @@ class op_cache final
             bool const was_live = (s.tag >> 32) == gen_;
             if (was_live)
             {
-                if (has_nontrivial_)
+                if (has_nontrivial_ && (s.tag & pod_flag) == 0)
                 {
                     s.as_op_mut()->~operation();
                 }
@@ -191,6 +211,59 @@ class op_cache final
             overflow_.push_back(std::make_unique<Decayed>(std::forward<Operation>(op)));
             return static_cast<Decayed const*>(overflow_.back().get());
         }
+    }
+
+    [[nodiscard]] auto find_bin(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b) const noexcept
+        -> void*
+    {
+        if (slots_.empty())
+        {
+            return nullptr;
+        }
+        auto const h = bin_hash(kind, a, b);
+        auto const expected = make_pod_tag(gen_, h);
+        auto const& s = slots_[h & mask_];
+        if (s.tag == expected)
+        {
+            auto const* const e = s.as_pod();
+            if (e->kind == kind && e->a == a && e->b == b)
+            {
+                return e->res;
+            }
+        }
+        return nullptr;
+    }
+
+    auto insert_bin(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b, void* const res) -> void
+    {
+        insert_pod(bin_hash(kind, a, b), pod_entry{a, b, 0, res, kind});
+    }
+
+    [[nodiscard]] auto find_tern(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b,
+                                 std::uintptr_t const c) const noexcept -> void*
+    {
+        if (slots_.empty())
+        {
+            return nullptr;
+        }
+        auto const h = tern_hash(kind, a, b, c);
+        auto const expected = make_pod_tag(gen_, h);
+        auto const& s = slots_[h & mask_];
+        if (s.tag == expected)
+        {
+            auto const* const e = s.as_pod();
+            if (e->kind == kind && e->a == a && e->b == b && e->c == c)
+            {
+                return e->res;
+            }
+        }
+        return nullptr;
+    }
+
+    auto insert_tern(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b, std::uintptr_t const c,
+                     void* const res) -> void
+    {
+        insert_pod(tern_hash(kind, a, b, c), pod_entry{a, b, c, res, kind});
     }
 
     auto clear() noexcept -> void
@@ -235,9 +308,55 @@ class op_cache final
     }
 
   private:
+    auto insert_pod(std::size_t const h, pod_entry const& entry) -> void
+    {
+        if (slots_.empty())
+        {
+            init(min_slots, hard_max_slots * sizeof(slot));
+        }
+        if (overwrites_ > slots_.size() && slots_.size() < max_slots_)
+        {
+            grow();
+        }
+        auto const expected = make_pod_tag(gen_, h);
+        auto& s = slots_[h & mask_];
+        bool const was_live = (s.tag >> 32) == gen_;
+        if (was_live)
+        {
+            if (has_nontrivial_ && (s.tag & pod_flag) == 0)
+            {
+                s.as_op_mut()->~operation();
+            }
+            ++overwrites_;
+        }
+        else
+        {
+            ++entries_;
+        }
+        ::new (static_cast<void*>(s.storage)) pod_entry{entry};
+        s.tag = expected;
+    }
+
+    static constexpr auto bin_hash(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b) noexcept
+        -> std::size_t
+    {
+        return mix_hash(static_cast<std::size_t>(kind) * 2654435761uz + a * P1 + b * P2);
+    }
+
+    static constexpr auto tern_hash(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b,
+                                    std::uintptr_t const c) noexcept -> std::size_t
+    {
+        return mix_hash(static_cast<std::size_t>(kind) * 2654435761uz + a * P1 + b * P2 + c * P3);
+    }
+
     static constexpr auto make_tag(std::uint32_t const gen, std::size_t const h) noexcept -> std::uint64_t
     {
-        return (static_cast<std::uint64_t>(gen) << 32) | static_cast<std::uint32_t>(h >> 32);
+        return (static_cast<std::uint64_t>(gen) << 32) | static_cast<std::uint32_t>(h >> 33);
+    }
+
+    static constexpr auto make_pod_tag(std::uint32_t const gen, std::size_t const h) noexcept -> std::uint64_t
+    {
+        return (static_cast<std::uint64_t>(gen) << 32) | pod_flag | static_cast<std::uint32_t>(h >> 33);
     }
 
     auto destroy_nontrivial() noexcept -> void
@@ -248,7 +367,7 @@ class op_cache final
         }
         for (auto& s : slots_)
         {
-            if ((s.tag >> 32) == gen_)
+            if ((s.tag >> 32) == gen_ && (s.tag & pod_flag) == 0)
             {
                 s.as_op_mut()->~operation();
                 s.tag = 0;

@@ -371,6 +371,29 @@ class manager
         return ct.insert(std::forward<Operation>(op));
     }
 
+    [[nodiscard]] auto cached_bin(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b) const noexcept
+        -> edge*
+    {
+        return static_cast<edge*>(ct.find_bin(kind, a, b));
+    }
+
+    auto cache_bin(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b, edge* const res) -> void
+    {
+        ct.insert_bin(kind, a, b, res);
+    }
+
+    [[nodiscard]] auto cached_tern(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b,
+                                   std::uintptr_t const c) const noexcept -> edge*
+    {
+        return static_cast<edge*>(ct.find_tern(kind, a, b, c));
+    }
+
+    auto cache_tern(op_kind const kind, std::uintptr_t const a, std::uintptr_t const b, std::uintptr_t const c,
+                    edge* const res) -> void
+    {
+        ct.insert_tern(kind, a, b, c, res);
+    }
+
     [[nodiscard]] auto top_var(edge_ptr const& f, edge_ptr const& g) const noexcept
     {
         assert(f);
