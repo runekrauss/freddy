@@ -8,6 +8,7 @@
 #include "freddy/detail/common.hpp"               // parallel_for
 #include "freddy/detail/edge.hpp"                 // detail::edge
 #include "freddy/detail/node.hpp"                 // detail::node
+#include "freddy/detail/op_cache.hpp"             // detail::op_cache
 #include "freddy/detail/operation.hpp"            // operation
 #include "freddy/detail/operation/compose.hpp"    // detail::compose
 #include "freddy/detail/operation/has_const.hpp"  // detail::has_const
@@ -245,7 +246,7 @@ class manager
         }
 
         consts.reserve(this->cfg.utable_size_hint);
-        ct.reserve(this->cfg.cache_size_hint);
+        ct.init(this->cfg.cache_size_hint, *this->cfg.heap_mem_limit / 4);
         etable.reserve(this->cfg.utable_size_hint);
         lvl2var.reserve(this->cfg.init_var_cap);
         ntable.reserve(this->cfg.utable_size_hint);
@@ -299,16 +300,14 @@ class manager
         requires std::is_base_of_v<operation, std::decay_t<Operation>>
     [[nodiscard]] auto cached(Operation const& op) const noexcept
     {
-        auto const entry = ct.find(&op);
-        return entry == ct.end() ? nullptr : static_cast<Operation const*>((*entry).get());
+        return ct.find(op);
     }
 
     template <class Operation>
         requires std::is_base_of_v<operation, std::decay_t<Operation>>
     auto cache(Operation&& op)
     {
-        return static_cast<Operation const*>(
-            (*ct.insert(std::make_unique<Operation>(std::forward<Operation>(op))).first).get());
+        return ct.insert(std::forward<Operation>(op));
     }
 
     [[nodiscard]] auto top_var(edge_ptr const& f, edge_ptr const& g) const noexcept
@@ -796,7 +795,7 @@ class manager
     }
 
   private:
-    using computed_table = boost::unordered_flat_set<std::unique_ptr<operation>, hash, equal>;  // CT
+    using computed_table = detail::op_cache;  // CT
 
     struct dtl_sift_result
     {
@@ -1024,6 +1023,10 @@ class manager
             if (ut.size() == ut.max_load() && heap_usage() > cfg.heap_mem_limit)
             {  // try GC to avoid expensive rehashing
                 gc();
+                if (ut.size() * 5 > ut.max_load() * 4)
+                {  // avoid GC thrashing when this UT is mostly live
+                    ut.rehash(ut.bucket_count() * 2);
+                }
             }
             return *ut.insert(boost::intrusive_ptr<T>{new T{std::forward<T>(obj)}}).first;
         }
@@ -1055,8 +1058,7 @@ class manager
         bytes += consts.capacity() * sizeof(edge_ptr);
 
         // cached operations
-        bytes += ct.size() * sizeof(operation);
-        bytes += ct.bucket_count() * sizeof(std::unique_ptr<operation>);
+        bytes += ct.size() * sizeof(computed_table::slot);
 
         return bytes;
     }

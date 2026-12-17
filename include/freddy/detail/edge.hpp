@@ -6,6 +6,7 @@
 
 #include "freddy/detail/common.hpp"  // is_nothrow_comparable
 #include "freddy/detail/node.hpp"    // ref_count
+#include "freddy/detail/pool.hpp"    // slab_pool
 
 #include <boost/smart_ptr/intrusive_ptr.hpp>  // intrusive_ptr_release
 
@@ -91,7 +92,31 @@ class edge final
         return v;
     }
 
+    static auto operator new(std::size_t const sz) -> void*
+    {
+        if (sz == sizeof(edge))
+        {
+            return edge_pool().allocate();
+        }
+        return ::operator new(sz);
+    }
+
+    static auto operator delete(void* const p, std::size_t const sz) noexcept -> void
+    {
+        if (sz == sizeof(edge))
+        {
+            edge_pool().deallocate(p);
+            return;
+        }
+        ::operator delete(p);
+    }
+
   private:
+    static auto& edge_pool() noexcept
+    {
+        static slab_pool<sizeof(edge), alignof(edge)> pool;
+        return pool;
+    }
     friend manager<EWeight, NValue>;
 
     ~edge() noexcept(std::is_nothrow_destructible_v<EWeight>) = default;  // for safety reasons

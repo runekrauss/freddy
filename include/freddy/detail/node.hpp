@@ -6,6 +6,7 @@
 
 #include "freddy/config.hpp"         // var_index
 #include "freddy/detail/common.hpp"  // hashable
+#include "freddy/detail/pool.hpp"    // slab_pool
 
 #include <boost/smart_ptr/intrusive_ptr.hpp>  // intrusive_ptr_add_ref
 
@@ -145,7 +146,31 @@ class node final
         return outer;
     }
 
+    static auto operator new(std::size_t const sz) -> void*
+    {
+        if (sz == sizeof(node))
+        {
+            return node_pool().allocate();
+        }
+        return ::operator new(sz);
+    }
+
+    static auto operator delete(void* const p, std::size_t const sz) noexcept -> void
+    {
+        if (sz == sizeof(node))
+        {
+            node_pool().deallocate(p);
+            return;
+        }
+        ::operator delete(p);
+    }
+
   private:
+    static auto& node_pool() noexcept
+    {
+        static slab_pool<sizeof(node), alignof(node)> pool;
+        return pool;
+    }
     enum struct type : std::uint8_t
     {
         INODE,  // inner node
