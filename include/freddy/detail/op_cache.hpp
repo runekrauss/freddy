@@ -1,4 +1,5 @@
-#pragma once
+#ifndef FREDDY_DETAIL_OP_CACHE_HPP
+#define FREDDY_DETAIL_OP_CACHE_HPP
 
 #include "freddy/detail/common.hpp"
 #include "freddy/detail/operation.hpp"
@@ -502,3 +503,5 @@ class op_cache final
 };
 
 }  // namespace freddy::detail
+
+#endif  // FREDDY_DETAIL_OP_CACHE_HPP

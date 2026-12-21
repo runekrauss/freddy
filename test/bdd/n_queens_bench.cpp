@@ -25,11 +25,11 @@ auto queens(std::int32_t const n, bdd_manager& mgr)
     std::vector<std::vector<bdd>> x(n, std::vector<bdd>(n));
     for (auto& row : x)
     {
-        std::ranges::generate(row, [&mgr]() { return mgr.var(); });
+        std::ranges::generate(row, [&mgr]() -> bdd { return mgr.var(); });
     }
 
     // Constraint (horizontal): Two queens must not be in the same row.
-    auto horiz_constr = [n, &mgr, &x = std::as_const(x)](std::int32_t const i, std::int32_t const j) {
+    auto horiz_constr = [n, &mgr, &x = std::as_const(x)](std::int32_t const i, std::int32_t const j) -> bdd {
         auto res = mgr.one();
         for (auto k = 0; k < n; ++k)
         {
@@ -42,7 +42,7 @@ auto queens(std::int32_t const n, bdd_manager& mgr)
     };
 
     // Constraint (vertical): Two queens must not be in the same column.
-    auto vert_constr = [n, &mgr, &x = std::as_const(x)](std::int32_t const i, std::int32_t const j) {
+    auto vert_constr = [n, &mgr, &x = std::as_const(x)](std::int32_t const i, std::int32_t const j) -> bdd {
         auto res = mgr.one();
         for (auto k = 0; k < n; ++k)
         {
@@ -55,7 +55,8 @@ auto queens(std::int32_t const n, bdd_manager& mgr)
     };
 
     // Constraint (diagonal): Two queens must not be on the same diagonal (either up-right or down-right).
-    auto diag_constr = [n, &mgr, &x = std::as_const(x)](std::int32_t const i, std::int32_t const j, bool const upward) {
+    auto diag_constr = [n, &mgr, &x = std::as_const(x)](std::int32_t const i, std::int32_t const j,
+                                                        bool const upward) -> bdd {
         auto res = mgr.one();
         for (auto k = 0; k < n; ++k)
         {

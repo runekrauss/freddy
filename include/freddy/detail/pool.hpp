@@ -1,4 +1,5 @@
-#pragma once
+#ifndef FREDDY_DETAIL_POOL_HPP
+#define FREDDY_DETAIL_POOL_HPP
 
 #include <algorithm>
 #include <cstddef>
@@ -96,3 +97,5 @@ class slab_pool final
 };
 
 }  // namespace freddy::detail
+
+#endif  // FREDDY_DETAIL_POOL_HPP

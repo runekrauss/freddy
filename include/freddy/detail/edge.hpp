@@ -117,7 +117,7 @@ class edge final
     }
 
   private:
-    static auto& edge_pool() noexcept
+    static auto edge_pool() noexcept -> auto&
     {
         static slab_pool<sizeof(edge), alignof(edge)> pool;
         return pool;

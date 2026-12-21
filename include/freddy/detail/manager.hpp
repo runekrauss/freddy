@@ -208,7 +208,7 @@ class manager
         {
             order[x] = x;
         }
-        std::ranges::sort(order, [this](var_index const a, var_index const b) {
+        std::ranges::sort(order, [this](var_index const a, var_index const b) -> bool {
             return vlist[a].ntable.size() > vlist[b].ntable.size();
         });
 
@@ -1401,8 +1401,8 @@ class manager
         std::swap(var2lvl[x], var2lvl[y]);
 
         // Local 2-level cleanup (top-down: y is now at lvl, x is now at lvl + 1).
-        auto cleanup = [](auto& ut) {
-            boost::unordered::erase_if(ut, [](auto const& item) { return item->is_dead(); });
+        auto cleanup = [](auto& ut) -> void {
+            boost::unordered::erase_if(ut, [](auto const& item) -> bool { return item->is_dead(); });
         };
         cleanup(vlist[y].etable);
         cleanup(vlist[y].ntable);

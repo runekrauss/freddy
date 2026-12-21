@@ -171,7 +171,7 @@ class node final
     }
 
   private:
-    static auto& node_pool() noexcept
+    static auto node_pool() noexcept -> auto&
     {
         static slab_pool<sizeof(node), alignof(node)> pool;
         return pool;
