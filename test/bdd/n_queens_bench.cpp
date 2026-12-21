@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <iostream>
@@ -107,21 +108,24 @@ auto main(int argc, char** argv) -> int
         std::int32_t const n = std::stoi(std::string{args.at(1)});
 
         freddy::config cfg;
-        if (args.size() >= 3)
+        auto const parse_at = [&args](std::size_t const idx) -> std::size_t {
+            return static_cast<std::size_t>(std::stoull(std::string{args.at(idx)}));
+        };
+        if (args.size() > 2)
         {
-            cfg.heap_mem_limit = std::stoull(std::string{args.at(2)});
+            cfg.heap_mem_limit = parse_at(2);
         }
-        if (args.size() >= 4)
+        if (args.size() > 3)
         {
-            cfg.utable_size_hint = std::stoull(std::string{args.at(3)});
+            cfg.utable_size_hint = parse_at(3);
         }
-        if (args.size() >= 5)
+        if (args.size() > 4)
         {
-            cfg.cache_size_hint = std::stoull(std::string{args.at(4)});
+            cfg.cache_size_hint = parse_at(4);
         }
-        if (args.size() >= 6)
+        if (args.size() > 5)
         {
-            cfg.init_var_cap = static_cast<var_index>(std::stoull(std::string{args.at(5)}));
+            cfg.init_var_cap = static_cast<var_index>(parse_at(5));
         }
 
         bdd_manager mgr{cfg};

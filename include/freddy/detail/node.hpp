@@ -56,7 +56,7 @@ static_assert(std::disjunction_v<
 // =====================================================================================================================
 
 template <hashable EWeight, hashable NValue>
-class node final
+class node final : public slab_allocated<node<EWeight, NValue>>
 {
   public:
     using edge_ptr = detail::edge_ptr<EWeight, NValue>;
@@ -146,36 +146,7 @@ class node final
         return outer;
     }
 
-    static auto operator new(std::size_t const sz) -> void*
-    {
-        if (sz == sizeof(node))
-        {
-            return node_pool().allocate();
-        }
-        return ::operator new(sz);
-    }
-
-    static auto operator delete(void* const ptr) noexcept -> void
-    {
-        node_pool().deallocate(ptr);
-    }
-
-    static auto operator delete(void* const ptr, std::size_t const sz) noexcept -> void
-    {
-        if (sz == sizeof(node))
-        {
-            node_pool().deallocate(ptr);
-            return;
-        }
-        ::operator delete(ptr);
-    }
-
   private:
-    static auto node_pool() noexcept -> auto&
-    {
-        static slab_pool<sizeof(node), alignof(node)> pool;
-        return pool;
-    }
     enum struct type : std::uint8_t
     {
         INODE,  // inner node

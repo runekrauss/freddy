@@ -42,7 +42,7 @@ using node_ptr = boost::intrusive_ptr<node<EWeight, NValue>>;  // for referencin
 // =====================================================================================================================
 
 template <hashable EWeight, hashable NValue>
-class edge final
+class edge final : public slab_allocated<edge<EWeight, NValue>>
 {
   public:
     using node_ptr = detail::node_ptr<EWeight, NValue>;
@@ -92,36 +92,7 @@ class edge final
         return v;
     }
 
-    static auto operator new(std::size_t const sz) -> void*
-    {
-        if (sz == sizeof(edge))
-        {
-            return edge_pool().allocate();
-        }
-        return ::operator new(sz);
-    }
-
-    static auto operator delete(void* const ptr) noexcept -> void
-    {
-        edge_pool().deallocate(ptr);
-    }
-
-    static auto operator delete(void* const ptr, std::size_t const sz) noexcept -> void
-    {
-        if (sz == sizeof(edge))
-        {
-            edge_pool().deallocate(ptr);
-            return;
-        }
-        ::operator delete(ptr);
-    }
-
   private:
-    static auto edge_pool() noexcept -> auto&
-    {
-        static slab_pool<sizeof(edge), alignof(edge)> pool;
-        return pool;
-    }
     friend manager<EWeight, NValue>;
 
     ~edge() noexcept(std::is_nothrow_destructible_v<EWeight>) = default;  // for safety reasons

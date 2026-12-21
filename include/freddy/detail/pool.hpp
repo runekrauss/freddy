@@ -70,16 +70,6 @@ class slab_pool final
         --live;
     }
 
-    [[nodiscard]] auto live_count() const noexcept -> std::size_t
-    {
-        return live;
-    }
-
-    [[nodiscard]] auto allocated_bytes() const noexcept -> std::size_t
-    {
-        return slabs.size() * SLAB_SIZE;
-    }
-
   private:
     auto grow() -> void
     {
@@ -94,6 +84,47 @@ class slab_pool final
     std::byte* end{nullptr};
     std::size_t live{0};
     std::vector<std::byte*> slabs;
+};
+
+template <class Derived>
+class slab_allocated
+{
+  public:
+    static auto operator new(std::size_t const sz) -> void*
+    {
+        return sz == sizeof(Derived) ? pool().allocate() : ::operator new(sz);
+    }
+
+    static auto operator delete(void* const ptr) noexcept -> void
+    {
+        pool().deallocate(ptr);
+    }
+
+    static auto operator delete(void* const ptr, std::size_t const sz) noexcept -> void
+    {
+        if (sz == sizeof(Derived))
+        {
+            pool().deallocate(ptr);
+            return;
+        }
+        ::operator delete(ptr);
+    }
+
+  private:
+    friend Derived;
+
+    slab_allocated() noexcept = default;
+    slab_allocated(slab_allocated const&) noexcept = default;
+    auto operator=(slab_allocated const&) noexcept -> slab_allocated& = default;
+    slab_allocated(slab_allocated&&) noexcept = default;
+    auto operator=(slab_allocated&&) noexcept -> slab_allocated& = default;
+    ~slab_allocated() noexcept = default;
+
+    static auto pool() noexcept -> auto&
+    {
+        static slab_pool<sizeof(Derived), alignof(Derived)> instance;
+        return instance;
+    }
 };
 
 }  // namespace freddy::detail

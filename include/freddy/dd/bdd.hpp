@@ -261,6 +261,11 @@ class bdd_manager final : public detail::manager<bool, bool>
         return std::bit_cast<std::uintptr_t>(n) | static_cast<std::uintptr_t>(neg);
     }
 
+    [[nodiscard]] auto top_var_of(var_index const a, var_index const b) const noexcept -> var_index
+    {
+        return var_level(a) <= var_level(b) ? a : b;
+    }
+
     auto antiv_rec(node* const fn, node* const gn) -> edge_ptr
     {
         if (fn == gn)
@@ -290,7 +295,7 @@ class bdd_manager final : public detail::manager<bool, bool>
 
         auto const fx = fn->br().x;
         auto const gx = gn->br().x;
-        auto const x = var_level(fx) <= var_level(gx) ? fx : gx;
+        auto const x = top_var_of(fx, gx);
         bool const f_at_x = (fx == x);
         bool const g_at_x = (gx == x);
 
@@ -395,27 +400,15 @@ class bdd_manager final : public detail::manager<bool, bool>
 
         if (fn->is_const())
         {
-            if (!fneg)
-            {
-                return constant(0);
-            }
-            return gflip ? uedge(gneg, ge->ch()) : edge_ptr{ge};
+            return fneg ? materialize(ge, gflip, gneg) : constant(0);
         }
         if (gn->is_const())
         {
-            if (!gneg)
-            {
-                return constant(0);
-            }
-            return fflip ? uedge(fneg, fe->ch()) : edge_ptr{fe};
+            return gneg ? materialize(fe, fflip, fneg) : constant(0);
         }
         if (fn == gn)
         {
-            if (fneg != gneg)
-            {
-                return constant(0);
-            }
-            return fflip ? uedge(fneg, fe->ch()) : edge_ptr{fe};
+            return fneg != gneg ? constant(0) : materialize(fe, fflip, fneg);
         }
 
         auto kf = ptr_key(fn, fneg);
@@ -432,7 +425,7 @@ class bdd_manager final : public detail::manager<bool, bool>
 
         auto const fx = fn->br().x;
         auto const gx = gn->br().x;
-        auto const x = var_level(fx) <= var_level(gx) ? fx : gx;
+        auto const x = top_var_of(fx, gx);
         bool const f_at_x = (fx == x);
         bool const g_at_x = (gx == x);
 
@@ -483,23 +476,6 @@ class bdd_manager final : public detail::manager<bool, bool>
         return flip ? uedge(neg, e->ch()) : edge_ptr{e};
     }
 
-    [[nodiscard]] auto ite_top_var(var_index const fx, var_index const gx, var_index const hx) const noexcept
-        -> var_index
-    {
-        auto x = fx;
-        auto xl = var_level(fx);
-        if (auto const gl = var_level(gx); gl < xl)
-        {
-            x = gx;
-            xl = gl;
-        }
-        if (var_level(hx) < xl)
-        {
-            x = hx;
-        }
-        return x;
-    }
-
     auto ite_terminal(edge* const fe, bool const fflip, edge* const ge, bool const gflip, edge* const he,
                       bool const hflip) -> edge_ptr
     {
@@ -526,14 +502,9 @@ class bdd_manager final : public detail::manager<bool, bool>
     }
 
     auto ite_binary_case(edge* const fe, bool const fflip, edge* const ge, bool const gflip, edge* const he,
-                         bool const hflip) -> edge_ptr
+                         bool const hflip, node* const fn, node* const gn, node* const hn, bool const gneg,
+                         bool const hneg) -> edge_ptr
     {
-        auto* const fn = fe->ch().get();
-        auto* const gn = ge->ch().get();
-        auto* const hn = he->ch().get();
-        bool const gneg = (ge->weight() != gflip);
-        bool const hneg = (he->weight() != hflip);
-
         if (gn == fn || gn->is_const())
         {
             bool const g_is_one = (gn == fn) ? !gneg : gneg;
@@ -567,23 +538,25 @@ class bdd_manager final : public detail::manager<bool, bool>
             fflip = fe->weight();
         }
 
-        if (auto bin = ite_binary_case(fe, fflip, ge, gflip, he, hflip))
+        auto* const fn = fe->ch().get();
+        auto* const gn = ge->ch().get();
+        auto* const hn = he->ch().get();
+        bool const gneg = (ge->weight() != gflip);
+        bool hneg = (he->weight() != hflip);
+
+        if (auto bin = ite_binary_case(fe, fflip, ge, gflip, he, hflip, fn, gn, hn, gneg, hneg))
         {
             return bin;
         }
 
         // Pull complement out of g: ite(f, ~g, h) == ~ite(f, g, ~h).
-        bool const out_neg = (ge->weight() != gflip);
+        bool const out_neg = gneg;
         if (out_neg)
         {
             gflip = !gflip;
             hflip = !hflip;
+            hneg = !hneg;
         }
-
-        auto* const fn = fe->ch().get();
-        auto* const gn = ge->ch().get();
-        auto* const hn = he->ch().get();
-        bool const hneg = (he->weight() != hflip);
 
         auto const kf = ptr_key(fn);
         auto const kg = ptr_key(gn);
@@ -597,7 +570,7 @@ class bdd_manager final : public detail::manager<bool, bool>
         auto const fx = fn->br().x;
         auto const gx = gn->br().x;
         auto const hx = hn->br().x;
-        auto const x = ite_top_var(fx, gx, hx);
+        auto const x = top_var_of(top_var_of(fx, gx), hx);
 
         bool const f_at_x = (fx == x);
         bool const g_at_x = (gx == x);

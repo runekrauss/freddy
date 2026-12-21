@@ -8,7 +8,6 @@
 
 #include <cstddef>  // std::size_t
 #include <cstdint>  // std::uint8_t
-#include <typeinfo>
 
 // *********************************************************************************************************************
 // Namespaces

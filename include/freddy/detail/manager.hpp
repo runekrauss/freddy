@@ -10,9 +10,7 @@
 #include "freddy/detail/node.hpp"                 // detail::node
 #include "freddy/detail/op_cache.hpp"             // detail::op_cache
 #include "freddy/detail/operation.hpp"            // operation
-#include "freddy/detail/operation/compose.hpp"    // detail::compose
 #include "freddy/detail/operation/has_const.hpp"  // detail::has_const
-#include "freddy/detail/operation/restr.hpp"      // detail::restr
 #include "freddy/detail/variable.hpp"             // variable
 #include "freddy/expansion.hpp"                   // to_string
 
@@ -225,32 +223,18 @@ class manager
             auto const start_lvl = var2lvl[x];
             std::pair<var_index, std::size_t> min{start_lvl, curr_nodes};
             auto limit = static_cast<std::size_t>(static_cast<double>(curr_nodes) * cfg.max_node_growth);
-            var_index stop_lvl = start_lvl;
+            bool const up_first = start_lvl < half;
 
-            if (start_lvl < half)
+            auto stop_lvl = up_first ? sift_dir<false>(start_lvl, curr_nodes, min, limit)
+                                     : sift_dir<true>(start_lvl, curr_nodes, min, limit);
+            if (curr_nodes > limit)
             {
-                stop_lvl = sift_up(start_lvl, curr_nodes, min, limit);
-                if (curr_nodes > limit)
-                {
-                    curr_nodes =
-                        static_cast<std::size_t>(static_cast<std::ptrdiff_t>(curr_nodes) + sift(stop_lvl, min.first));
-                    stop_lvl = min.first;
-                }
-                stop_lvl = sift_down(stop_lvl, curr_nodes, min, limit);
+                apply_delta(curr_nodes, sift(stop_lvl, min.first));
+                stop_lvl = min.first;
             }
-            else
-            {
-                stop_lvl = sift_down(start_lvl, curr_nodes, min, limit);
-                if (curr_nodes > limit)
-                {
-                    curr_nodes =
-                        static_cast<std::size_t>(static_cast<std::ptrdiff_t>(curr_nodes) + sift(stop_lvl, min.first));
-                    stop_lvl = min.first;
-                }
-                stop_lvl = sift_up(stop_lvl, curr_nodes, min, limit);
-            }
-
-            curr_nodes = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(curr_nodes) + sift(stop_lvl, min.first));
+            stop_lvl = up_first ? sift_dir<true>(stop_lvl, curr_nodes, min, limit)
+                                : sift_dir<false>(stop_lvl, curr_nodes, min, limit);
+            apply_delta(curr_nodes, sift(stop_lvl, min.first));
         }
 
         gc();  // sweep any stray lower-level dead edges and ensure ct is clean
@@ -896,23 +880,6 @@ class manager
   private:
     using computed_table = detail::op_cache;  // CT
 
-    [[nodiscard]] auto is_shannon_var_above(edge_ptr const& cond, edge_ptr const& hi, edge_ptr const& lo) const noexcept
-        -> bool
-    {
-        if (cond->is_const())
-        {
-            return false;
-        }
-        auto const y = cond->v->inner.x;
-        if (vlist[y].t != expansion::S || cond->v->inner.hi != consts[1] || cond->v->inner.lo != consts[0])
-        {
-            return false;
-        }
-        auto const y_lvl = var2lvl[y];
-        return (hi->is_const() || var2lvl[hi->v->inner.x] > y_lvl) &&
-               (lo->is_const() || var2lvl[lo->v->inner.x] > y_lvl);
-    }
-
     auto compose_combine_shannon(edge_ptr const& cond, edge_ptr&& hi, edge_ptr&& lo, EWeight const& reg) -> edge_ptr
     {
         if (hi == lo || cond == consts[1])
@@ -923,16 +890,24 @@ class manager
         {
             return std::move(lo);
         }
-        if (is_shannon_var_above(cond, hi, lo))
+        if (!cond->is_const())
         {
             auto const y = cond->v->inner.x;
-            if (cond->w == reg)
+            auto const y_lvl = var2lvl[y];
+            bool const shannon_above = vlist[y].t == expansion::S && cond->v->inner.hi == consts[1] &&
+                                       cond->v->inner.lo == consts[0] &&
+                                       (hi->is_const() || var2lvl[hi->v->inner.x] > y_lvl) &&
+                                       (lo->is_const() || var2lvl[lo->v->inner.x] > y_lvl);
+            if (shannon_above)
             {
-                return branch(y, std::move(hi), std::move(lo));
-            }
-            if constexpr (std::is_same_v<EWeight, bool>)
-            {
-                return branch(y, std::move(lo), std::move(hi));
+                if (cond->w == reg)
+                {
+                    return branch(y, std::move(hi), std::move(lo));
+                }
+                if constexpr (std::is_same_v<EWeight, bool>)
+                {
+                    return branch(y, std::move(lo), std::move(hi));
+                }
             }
         }
         if constexpr (std::is_same_v<EWeight, bool> && std::is_same_v<NValue, bool>)
@@ -1050,6 +1025,19 @@ class manager
         }
     }
 
+    template <bool IsExist, class EvalLo>
+    auto quantify_combine(edge_ptr r1, EvalLo const& eval_lo) -> edge_ptr
+    {
+        if constexpr (IsExist)
+        {
+            return r1 == consts[1] ? std::move(r1) : disj(r1, eval_lo());
+        }
+        else
+        {
+            return r1 == consts[0] ? std::move(r1) : conj(r1, eval_lo());
+        }
+    }
+
     template <bool IsExist>
     auto quantify_shannon_rec(edge_ptr const& e, bool const neg, std::vector<bool> const& in_set,
                               var_index const max_lvl, boost::unordered_flat_map<std::uintptr_t, edge_ptr>& memo)
@@ -1059,7 +1047,6 @@ class manager
         {
             return neg ? complement(e) : e;
         }
-
         bool const eff_neg = (e->w != neg);
         auto const key = std::bit_cast<std::uintptr_t>(e->v.get()) | static_cast<std::uintptr_t>(eff_neg);
         if (auto const it = memo.find(key); it != memo.end())
@@ -1068,30 +1055,12 @@ class manager
         }
 
         auto const x = e->v->inner.x;
-        edge_ptr res;
-        if (in_set[x])
-        {
-            auto r_hi = quantify_shannon_rec<IsExist>(e->v->inner.hi, eff_neg, in_set, max_lvl, memo);
-            if constexpr (IsExist)
-            {
-                res = (r_hi == consts[1])
-                          ? std::move(r_hi)
-                          : disj(r_hi, quantify_shannon_rec<IsExist>(e->v->inner.lo, eff_neg, in_set, max_lvl, memo));
-            }
-            else
-            {
-                res = (r_hi == consts[0])
-                          ? std::move(r_hi)
-                          : conj(r_hi, quantify_shannon_rec<IsExist>(e->v->inner.lo, eff_neg, in_set, max_lvl, memo));
-            }
-        }
-        else
-        {
-            auto r_hi = quantify_shannon_rec<IsExist>(e->v->inner.hi, eff_neg, in_set, max_lvl, memo);
-            auto r_lo = quantify_shannon_rec<IsExist>(e->v->inner.lo, eff_neg, in_set, max_lvl, memo);
-            res = branch(x, std::move(r_hi), std::move(r_lo));
-        }
-
+        auto r_hi = quantify_shannon_rec<IsExist>(e->v->inner.hi, eff_neg, in_set, max_lvl, memo);
+        auto eval_lo = [&]() -> edge_ptr {
+            return quantify_shannon_rec<IsExist>(e->v->inner.lo, eff_neg, in_set, max_lvl, memo);
+        };
+        auto res =
+            in_set[x] ? quantify_combine<IsExist>(std::move(r_hi), eval_lo) : branch(x, std::move(r_hi), eval_lo());
         memo.emplace(key, res);
         return res;
     }
@@ -1111,29 +1080,18 @@ class manager
 
         auto const x = e->v->inner.x;
         auto [f1, f0] = quantify_cofactors(e, reg);
+        auto r1 = quantify_general_rec<IsExist>(f1, in_set, max_lvl, reg, memo);
+        auto eval_lo = [&]() -> edge_ptr { return quantify_general_rec<IsExist>(f0, in_set, max_lvl, reg, memo); };
         edge_ptr res;
         if (in_set[x])
         {
-            auto r1 = quantify_general_rec<IsExist>(f1, in_set, max_lvl, reg, memo);
-            if constexpr (IsExist)
-            {
-                res = (r1 == consts[1]) ? std::move(r1)
-                                        : disj(r1, quantify_general_rec<IsExist>(f0, in_set, max_lvl, reg, memo));
-            }
-            else
-            {
-                res = (r1 == consts[0]) ? std::move(r1)
-                                        : conj(r1, quantify_general_rec<IsExist>(f0, in_set, max_lvl, reg, memo));
-            }
+            res = quantify_combine<IsExist>(std::move(r1), eval_lo);
         }
         else
         {
-            auto r1 = quantify_general_rec<IsExist>(f1, in_set, max_lvl, reg, memo);
-            auto r0 = quantify_general_rec<IsExist>(f0, in_set, max_lvl, reg, memo);
-            res = (vlist[x].t == expansion::S) ? branch(x, std::move(r1), std::move(r0))
-                                               : ite(vars[x], std::move(r1), std::move(r0));
+            res = (vlist[x].t == expansion::S) ? branch(x, std::move(r1), eval_lo())
+                                               : ite(vars[x], std::move(r1), eval_lo());
         }
-
         memo.emplace(e, res);
         return res;
     }
@@ -1489,30 +1447,25 @@ class manager
         return delta;
     }
 
-    auto sift_down(var_index lvl, std::size_t& curr_nodes, std::pair<var_index, std::size_t>& min, std::size_t& limit)
+    static auto apply_delta(std::size_t& curr_nodes, std::ptrdiff_t const delta) noexcept -> void
     {
-        while (lvl + 1 < var_count() && curr_nodes <= limit)
-        {
-            curr_nodes = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(curr_nodes) + exchange(lvl++));
-
-            if (curr_nodes < min.second)
-            {
-                min = {lvl, curr_nodes};
-                limit =
-                    std::min(limit, static_cast<std::size_t>(static_cast<double>(curr_nodes) * cfg.max_node_growth));
-            }
-        }
-
-        return lvl;
+        curr_nodes = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(curr_nodes) + delta);
     }
 
-    auto sift_up(var_index lvl, std::size_t& curr_nodes, std::pair<var_index, std::size_t>& min, std::size_t& limit)
+    template <bool Down>
+    auto sift_dir(var_index lvl, std::size_t& curr_nodes, std::pair<var_index, std::size_t>& min, std::size_t& limit)
+        -> var_index
     {
-        while (lvl > 0 && curr_nodes <= limit)
+        while ((Down ? lvl + 1 < var_count() : lvl > 0) && curr_nodes <= limit)
         {
-            --lvl;
-            curr_nodes = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(curr_nodes) + exchange(lvl));
-
+            if constexpr (Down)
+            {
+                apply_delta(curr_nodes, exchange(lvl++));
+            }
+            else
+            {
+                apply_delta(curr_nodes, exchange(--lvl));
+            }
             if (curr_nodes < min.second)
             {
                 min = {lvl, curr_nodes};
@@ -1520,7 +1473,6 @@ class manager
                     std::min(limit, static_cast<std::size_t>(static_cast<double>(curr_nodes) * cfg.max_node_growth));
             }
         }
-
         return lvl;
     }
 
