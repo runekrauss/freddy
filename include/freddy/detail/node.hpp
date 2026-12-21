@@ -6,6 +6,7 @@
 
 #include "freddy/config.hpp"         // var_index
 #include "freddy/detail/common.hpp"  // hashable
+#include "freddy/detail/pool.hpp"    // slab_pool
 
 #include <boost/smart_ptr/intrusive_ptr.hpp>  // intrusive_ptr_add_ref
 
@@ -55,7 +56,7 @@ static_assert(std::disjunction_v<
 // =====================================================================================================================
 
 template <hashable EWeight, hashable NValue>
-class node final
+class node final : public slab_allocated<node<EWeight, NValue>>
 {
   public:
     using edge_ptr = detail::edge_ptr<EWeight, NValue>;
@@ -106,8 +107,8 @@ class node final
     auto operator()() const noexcept(std::is_nothrow_invocable_v<std::hash<NValue> const&, NValue const&>)
     {
         // x is not part of this function since several UTs are provided.
-        return is_const() ? std::hash<NValue>{}(outer)  // hash can force an overflow to increase entropy
-                          : std::hash<edge_ptr>{}(inner.hi) * P1 + std::hash<edge_ptr>{}(inner.lo) * P2;
+        return mix_hash(is_const() ? std::hash<NValue>{}(outer)  // hash can force an overflow to increase entropy
+                                   : std::hash<edge_ptr>{}(inner.hi) * P1 + std::hash<edge_ptr>{}(inner.lo) * P2);
     }
 
     friend auto operator==(node const& lhs, node const& rhs) noexcept(is_nothrow_comparable<NValue, NValue>)

@@ -6,6 +6,7 @@
 
 #include "freddy/detail/common.hpp"  // is_nothrow_comparable
 #include "freddy/detail/node.hpp"    // ref_count
+#include "freddy/detail/pool.hpp"    // slab_pool
 
 #include <boost/smart_ptr/intrusive_ptr.hpp>  // intrusive_ptr_release
 
@@ -41,7 +42,7 @@ using node_ptr = boost::intrusive_ptr<node<EWeight, NValue>>;  // for referencin
 // =====================================================================================================================
 
 template <hashable EWeight, hashable NValue>
-class edge final
+class edge final : public slab_allocated<edge<EWeight, NValue>>
 {
   public:
     using node_ptr = detail::node_ptr<EWeight, NValue>;
@@ -63,7 +64,7 @@ class edge final
 
     auto operator()() const noexcept(std::is_nothrow_invocable_v<std::hash<EWeight> const&, EWeight const&>)
     {  // considering large primes typically results in few hash ranges with an accumulation of similarities
-        return std::hash<EWeight>{}(w)*P1 + std::hash<node_ptr>{}(v)*P2;
+        return mix_hash(std::hash<EWeight>{}(w)*P1 + std::hash<node_ptr>{}(v)*P2);
     }
 
     friend auto operator==(edge const& lhs, edge const& rhs) noexcept(is_nothrow_comparable<EWeight, EWeight>)
