@@ -72,13 +72,37 @@ class basic_bmd_manager;
 // =====================================================================================================================
 
 // used as weight and node value due to numerical interpretations and evaluations
-using bmd_int = wide;  // of the default BMDs below
+using bmd_int = boost::safe_numerics::safe<std::int64_t>;  // of the default BMDs below, detects overflows
+
+// no alias for the underlying type here to avoid "polluting" the namespace
+static_assert(std::is_integral_v<boost::safe_numerics::base_type<bmd_int>::type> &&
+                  std::is_signed_v<boost::safe_numerics::base_type<bmd_int>::type>,
+              "bmd_int must be signed");
+
+// the functions of wide.hpp that a weight has to provide
+
+// |a| <= |b|
+inline auto magnitude_le(bmd_int const& a, bmd_int const& b) noexcept -> bool
+{
+    using raw_int = boost::safe_numerics::base_type<bmd_int>::type;
+    return std::abs(static_cast<raw_int>(a)) <= std::abs(static_cast<raw_int>(b));
+}
+
+// greatest common divisor with the sign that makes lo, or hi if lo is 0, positive after the division
+inline auto signed_gcd(bmd_int const& hi, bmd_int const& lo) noexcept -> bmd_int
+{
+    using raw_int = boost::safe_numerics::base_type<bmd_int>::type;
+    // as there is no risk of overflow in this operation
+    auto const hiw = static_cast<raw_int>(hi);
+    auto const low = static_cast<raw_int>(lo);
+    return low < 0 || (hiw < 0 && low == 0) ? -std::gcd(hiw, low) : std::gcd(hiw, low);
+}
 
 // =====================================================================================================================
 // Types
 // =====================================================================================================================
 
-template <class Weight>  // wide or wide_int<N>
+template <class Weight>  // bmd_int, wide or wide_int<N>
 class basic_bmd final    // (multiplicative) binary moment diagram
 {
     using bmd = basic_bmd;
@@ -1168,7 +1192,7 @@ inline auto basic_bmd<Weight>::dump_dot(std::ostream& os) const
 }
 
 // =====================================================================================================================
-// Default: weights with 128 bits
+// Default: checked weights with 64 bits
 // =====================================================================================================================
 
 using bmd = basic_bmd<bmd_int>;

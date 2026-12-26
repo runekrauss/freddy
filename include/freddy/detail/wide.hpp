@@ -16,6 +16,11 @@
 #include <limits>
 #include <ostream>
 
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"  // __int128
+#endif
+
 namespace freddy
 {
 
@@ -291,5 +296,9 @@ template <size_t N> struct hash<freddy::wide_int<N>> final
 template <size_t N> struct numeric_limits<freddy::wide_int<N>> { static constexpr int digits = freddy::wide_int<N>::bits - 1; };
 
 }  // namespace std
+
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
 
 #endif  // FREDDY_DETAIL_WIDE_HPP
