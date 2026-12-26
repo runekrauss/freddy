@@ -1379,7 +1379,11 @@ class manager
         auto const& search = ut.find(&obj);
         if (search == ut.end())
         {
+#ifndef NO_HEAP_CHECK
             if (!in_exchange && ut.size() == ut.max_load() && heap_usage() > cfg.heap_mem_limit)
+#else
+            if (false)
+#endif
             {  // try GC to avoid expensive rehashing
                 gc();
                 if (ut.size() * 5 > ut.max_load() * 4)
